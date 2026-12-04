@@ -1,21 +1,45 @@
 /**
  * Client-side mirror of the authoritative room state — the exact state
- * model the Tez engine simulates (planar position, velocity, facing).
+ * model the Tez engine simulates (planar position, velocity, facing,
+ * plus 3D position, velocity, rotation and scale).
  * Includes receive-timestamped interpolation buffers so renderers of any
  * dimension (2D, 3D, VR) can sample smooth poses between snapshots.
  *
- * 3D/VR games typically map the planar (x, y) pair onto their ground
- * plane and `facing` onto yaw; game-specific state beyond this model
- * travels over actions/enveloped data.
+ * 2D games typically use the planar (x, y) pair and `facing`; 3D/VR
+ * games use pos3d, vel3d, rotation (quaternion) and scale.
  */
 
-import { F_ALL, type PlayerDelta, spawnPosition, type Vec2 } from './types.js';
+import {
+  F_ALL,
+  VEC3_ONE,
+  VEC3_ZERO,
+  QUAT_IDENTITY,
+  type PlayerDelta,
+  type Quat,
+  type Vec2,
+  type Vec3,
+  spawnPosition,
+  spawnPosition3d,
+} from './types.js';
 
 interface Sample {
   time: number; // seconds on the client network clock
   x: number;
   y: number;
   facing: number;
+  // 3D fields
+  x3: number;
+  y3: number;
+  z3: number;
+  // rotation as quaternion
+  rx: number;
+  ry: number;
+  rz: number;
+  rw: number;
+  // scale
+  sx: number;
+  sy: number;
+  sz: number;
 }
 
 const BUFFER_SIZE = 32;
@@ -29,9 +53,20 @@ export class TezPlayerView {
   static readonly TELEPORT_DISTANCE = 25;
 
   readonly peerId: number;
+  /** 2D position (for 2D games). */
   position: Vec2;
+  /** 2D velocity (for 2D games). */
   velocity: Vec2 = { x: 0, y: 0 };
+  /** 2D facing angle in radians (for 2D games). */
   facing = 0;
+  /** 3D position (for 3D games). */
+  position3d: Vec3 = { ...VEC3_ZERO };
+  /** 3D velocity (for 3D games). */
+  velocity3d: Vec3 = { ...VEC3_ZERO };
+  /** 3D rotation as quaternion (for 3D games). */
+  rotation: Quat = { ...QUAT_IDENTITY };
+  /** Scale (uniform or per-axis). */
+  scale: Vec3 = { ...VEC3_ONE };
   lastTick = 0;
   /** True once at least one full (F_ALL) snapshot has been applied. */
   hasFullSnapshot = false;
@@ -42,7 +77,9 @@ export class TezPlayerView {
 
   constructor(peerId: number, initialPosition?: Vec2) {
     this.peerId = peerId;
-    this.position = initialPosition ?? spawnPosition(peerId);
+    const sp2 = initialPosition ?? spawnPosition(peerId);
+    this.position = sp2;
+    this.position3d = spawnPosition3d(peerId);
   }
 
   /** Apply one decoded delta; `now` is the network-clock receive time (s). */
@@ -50,10 +87,14 @@ export class TezPlayerView {
     if (delta.pos) this.position = delta.pos;
     if (delta.vel) this.velocity = delta.vel;
     if (delta.facing !== undefined) this.facing = delta.facing;
+    if (delta.pos3d) this.position3d = delta.pos3d;
+    if (delta.vel3d) this.velocity3d = delta.vel3d;
+    if (delta.rotation) this.rotation = delta.rotation;
+    if (delta.scale) this.scale = delta.scale;
     this.lastTick = tick;
     if (delta.mask === F_ALL) this.hasFullSnapshot = true;
 
-    // Discontinuities are detected by distance: a big jump wipes history.
+    // Discontinuities are detected by 2D distance: a big jump wipes history.
     if (this.count > 0) {
       const last = this.at(this.count - 1);
       const dx = this.position.x - last.x;
@@ -66,7 +107,22 @@ export class TezPlayerView {
     }
 
     const end = (this.start + this.count) % BUFFER_SIZE;
-    this.buf[end] = { time: now, x: this.position.x, y: this.position.y, facing: this.facing };
+    this.buf[end] = {
+      time: now,
+      x: this.position.x,
+      y: this.position.y,
+      facing: this.facing,
+      x3: this.position3d.x,
+      y3: this.position3d.y,
+      z3: this.position3d.z,
+      rx: this.rotation.x,
+      ry: this.rotation.y,
+      rz: this.rotation.z,
+      rw: this.rotation.w,
+      sx: this.scale.x,
+      sy: this.scale.y,
+      sz: this.scale.z,
+    };
     if (this.count === BUFFER_SIZE) {
       this.start = (this.start + 1) % BUFFER_SIZE;
     } else {
@@ -84,7 +140,7 @@ export class TezPlayerView {
   }
 
   /**
-   * Interpolated pose at `renderTime` (seconds, same clock as the receive
+   * Interpolated 2D pose at `renderTime` (seconds, same clock as the receive
    * timestamps). Before/after the buffered range the pose clamps to the
    * oldest/newest sample, extrapolating at most `maxExtrapolation` seconds
    * along the last known velocity.
@@ -131,6 +187,74 @@ export class TezPlayerView {
     out.pos = { x: newest.x, y: newest.y };
     out.facing = newest.facing;
   }
+
+  /**
+   * Interpolated 3D pose at `renderTime`. Clamps to the oldest/newest
+   * sample outside the buffered range; extrapolates position along
+   * velocity3d up to `maxExtrapolation` seconds. Rotation is slerped.
+   */
+  sampleInterpolated3d(
+    renderTime: number,
+    maxExtrapolation: number,
+    out: { pos: Vec3; rotation: Quat; scale: Vec3 },
+  ): void {
+    if (this.count === 0) {
+      out.pos = { ...this.position3d };
+      out.rotation = { ...this.rotation };
+      out.scale = { ...this.scale };
+      return;
+    }
+
+    const newest = this.at(this.count - 1);
+    if (renderTime >= newest.time) {
+      const ahead = Math.min(renderTime - newest.time, maxExtrapolation);
+      out.pos = {
+        x: newest.x3 + this.velocity3d.x * ahead,
+        y: newest.y3 + this.velocity3d.y * ahead,
+        z: newest.z3 + this.velocity3d.z * ahead,
+      };
+      out.rotation = { x: newest.rx, y: newest.ry, z: newest.rz, w: newest.rw };
+      out.scale = { x: newest.sx, y: newest.sy, z: newest.sz };
+      return;
+    }
+
+    const oldest = this.at(0);
+    if (renderTime <= oldest.time) {
+      out.pos = { x: oldest.x3, y: oldest.y3, z: oldest.z3 };
+      out.rotation = { x: oldest.rx, y: oldest.ry, z: oldest.rz, w: oldest.rw };
+      out.scale = { x: oldest.sx, y: oldest.sy, z: oldest.sz };
+      return;
+    }
+
+    for (let i = this.count - 1; i > 0; i--) {
+      const s1 = this.at(i);
+      const s0 = this.at(i - 1);
+      if (renderTime >= s0.time && renderTime <= s1.time) {
+        const span = s1.time - s0.time;
+        const t = span > 0 ? (renderTime - s0.time) / span : 1;
+        out.pos = {
+          x: s0.x3 + (s1.x3 - s0.x3) * t,
+          y: s0.y3 + (s1.y3 - s0.y3) * t,
+          z: s0.z3 + (s1.z3 - s0.z3) * t,
+        };
+        out.rotation = slerpQuat(
+          { x: s0.rx, y: s0.ry, z: s0.rz, w: s0.rw },
+          { x: s1.rx, y: s1.ry, z: s1.rz, w: s1.rw },
+          t,
+        );
+        out.scale = {
+          x: s0.sx + (s1.sx - s0.sx) * t,
+          y: s0.sy + (s1.sy - s0.sy) * t,
+          z: s0.sz + (s1.sz - s0.sz) * t,
+        };
+        return;
+      }
+    }
+
+    out.pos = { x: newest.x3, y: newest.y3, z: newest.z3 };
+    out.rotation = { x: newest.rx, y: newest.ry, z: newest.rz, w: newest.rw };
+    out.scale = { x: newest.sx, y: newest.sy, z: newest.sz };
+  }
 }
 
 /** Shortest-arc angle interpolation (radians). */
@@ -139,6 +263,46 @@ export function lerpAngle(a: number, b: number, t: number): number {
   if (delta > Math.PI) delta -= Math.PI * 2;
   if (delta < -Math.PI) delta += Math.PI * 2;
   return a + delta * t;
+}
+
+/** Spherical linear interpolation for quaternions (shortest arc). */
+export function slerpQuat(a: Quat, b: Quat, t: number): Quat {
+  let dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+  // If the dot product is negative, negate one quaternion to take the
+  // shortest arc.
+  let bx = b.x, by = b.y, bz = b.z, bw = b.w;
+  if (dot < 0) {
+    bx = -bx; by = -by; bz = -bz; bw = -bw;
+    dot = -dot;
+  }
+  // If quaternions are very close, use linear interpolation to avoid
+  // division by zero in slerp.
+  if (dot > 0.9995) {
+    return normalizeQuat({
+      x: a.x + (bx - a.x) * t,
+      y: a.y + (by - a.y) * t,
+      z: a.z + (bz - a.z) * t,
+      w: a.w + (bw - a.w) * t,
+    });
+  }
+  const theta0 = Math.acos(dot);
+  const theta = theta0 * t;
+  const sinTheta = Math.sin(theta);
+  const sinTheta0 = Math.sin(theta0);
+  const s0 = Math.cos(theta) - dot * sinTheta / sinTheta0;
+  const s1 = sinTheta / sinTheta0;
+  return {
+    x: a.x * s0 + bx * s1,
+    y: a.y * s0 + by * s1,
+    z: a.z * s0 + bz * s1,
+    w: a.w * s0 + bw * s1,
+  };
+}
+
+function normalizeQuat(q: Quat): Quat {
+  const len = Math.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+  if (len < 1e-10) return { ...QUAT_IDENTITY };
+  return { x: q.x / len, y: q.y / len, z: q.z / len, w: q.w / len };
 }
 
 export class TezWorldMirror {

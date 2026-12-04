@@ -1,6 +1,6 @@
 {
   "name": "@cloudfort/tez-sdk",
-  "version": "0.1.0",
+  "version": "0.1.13",
   "description": "Blazing-fast realtime client SDK for the Tez UDP engine — for any game (2D, 3D, VR) and any application or service, in Node.js and the browser.",
   "type": "module",
   "license": "MIT",
@@ -17,12 +17,31 @@
       "types": "./dist/node.d.ts",
       "default": "./dist/node.js"
     },
+    "./wire": {
+      "types": "./dist/wire.d.ts",
+      "default": "./dist/wire.js"
+    },
+    "./channels": {
+      "types": "./dist/channels/index.d.ts",
+      "default": "./dist/channels/index.js"
+    },
+    "./echo": {
+      "types": "./dist/echo/index.d.ts",
+      "default": "./dist/echo/index.js"
+    },
+    "./dist/*": "./dist/*",
     "./package.json": "./package.json"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "browser": {
+    "./dist/transports/udp.js": false,
+    "./dist/bridge.js": false,
+    "./dist/node.js": false
+  },
   "files": [
     "dist",
+    "scripts",
     "README.md"
   ],
   "scripts": {
@@ -31,9 +50,13 @@
     "test:watch": "vitest"
   },
   "peerDependencies": {
+    "laravel-echo": "~2.5.0",
     "ws": "^8.0.0"
   },
   "peerDependenciesMeta": {
+    "laravel-echo": {
+      "optional": true
+    },
     "ws": {
       "optional": true
     }
@@ -41,6 +64,7 @@
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/ws": "^8.18.1",
+    "laravel-echo": "2.5.0",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0",
     "ws": "^8.18.0"

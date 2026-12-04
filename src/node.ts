@@ -5,29 +5,49 @@
  * - `UdpTransport`: raw dgram transport, the fastest path to the engine.
  * - `TezBridge`: WebSocket↔UDP tunnel server exposing the engine to
  *   browsers.
- * - `createTezClient`: one-call convenience over UDP.
+ * - `createTezClient`: one-call convenience over UDP or a WS tunnel
+ *   (`config.protocol`).
  */
 
 export * from './index.js';
 export { UdpTransport, type UdpTransportOptions } from './transports/udp.js';
-export { TezBridge, type TezBridgeOptions, type BridgeClient } from './bridge.js';
+export {
+  TezBridge,
+  applyRepoint,
+  isRepointMessage,
+  type TezBridgeOptions,
+  type BridgeClient,
+  type TunnelUdp,
+} from './bridge.js';
 
 import { TezClient, type TezClientConfig } from './client.js';
 import { UdpTransport, type UdpTransportOptions } from './transports/udp.js';
+import { WebSocketTunnelTransport } from './transports/websocket.js';
 
 /**
- * Convenience factory: a TezClient over raw UDP.
+ * Convenience factory: a TezClient over the protocol picked in
+ * `config.protocol` — raw UDP (default, fastest) or a WebSocket tunnel
+ * through a `TezBridge` (`'ws'`, TCP; use `config.bridgeUrl` to point at
+ * e.g. `wss://tez.cloudfort.ir/tez`).
  *
  * ```ts
  * import { createTezClient } from '@tez/sdk/node';
  *
- * const client = createTezClient({ host: '127.0.0.1', port: 9210 }, { room: 'arena' });
- * const { peerId } = await client.connect();
+ * const udp = createTezClient({ host: '194.62.43.188', port: 9000 }, { room: 'arena' });
+ * const tcp = createTezClient(
+ *   { host: 'tez.cloudfort.ir', port: 9000 },
+ *   { room: 'arena', protocol: 'ws', bridgeUrl: 'wss://tez.cloudfort.ir/tez' },
+ * );
+ * const { peerId } = await tcp.connect();
  * ```
  */
 export function createTezClient(
   target: UdpTransportOptions,
   config: TezClientConfig = {},
 ): TezClient {
+  if (config.protocol === 'ws') {
+    const url = config.bridgeUrl ?? `ws://${target.host}:${target.port}/tez`;
+    return new TezClient(config, new WebSocketTunnelTransport({ url }));
+  }
   return new TezClient(config, new UdpTransport(target));
 }

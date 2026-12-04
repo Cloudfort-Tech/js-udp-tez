@@ -30,13 +30,14 @@ export * from './types.js';
 // Building blocks (exported for tests, tools and custom transports).
 export { AckTracker } from './ack.js';
 export { Emitter } from './emitter.js';
-export type { TezTransport } from './transport.js';
+export type { TezTransport, TezTransportTarget, TezReopenableTransport } from './transport.js';
+export { isReopenableTransport, isControlCapableTransport } from './transport.js';
 
 // The client itself.
-export { TezClient, type TezClientConfig, type TezClientEvents } from './client.js';
+export { TezClient, parseTezAddr, type TezClientConfig, type TezClientEvents } from './client.js';
 
 // World state helpers.
-export { TezWorldMirror, TezPlayerView, lerpAngle } from './world.js';
+export { TezWorldMirror, TezPlayerView, lerpAngle, slerpQuat } from './world.js';
 export { TezLocalPredictor } from './predictor.js';
 
 // Structured data channel (envelopes over the reliable chat wire message).

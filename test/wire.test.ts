@@ -20,25 +20,25 @@ const buf = () => new Uint8Array(MAX_PACKET);
 
 /** Rust vector strings (byte lists) as emitted by the wire-vectors example. */
 const V = {
-  hello: 'e2 07 01 00 00 00 00 00 0e 00 75 6e 69 74 79 2d 74 6f 6b 65 6e 2d 34 38',
-  welcome: 'e2 07 01 01 01 00 00 00 07 00 00 00 1e',
-  joinRoom: 'e2 07 01 02 01 00 00 00 05 00 6c 6f 62 62 79',
-  roomJoined: 'e2 07 01 03 02 00 00 00 03 00 00 00',
-  leaveRoom: 'e2 07 01 04 03 00 00 00',
-  input: 'e2 07 01 05 00 00 00 00 00 00 c0 3f 00 00 10 c0 00 00 e0 3f',
-  action: 'e2 07 01 06 04 00 00 00 09 00 0c 00 00 00',
-  chat: 'e2 07 01 0c 05 00 00 00 05 00 67 67 20 77 70',
-  custom: 'e2 07 01 0d 0b 00 00 00 4d 00 04 00 01 02 03 ff',
+  hello: 'e2 07 02 00 00 00 00 00 0e 00 75 6e 69 74 79 2d 74 6f 6b 65 6e 2d 34 38',
+  welcome: 'e2 07 02 01 01 00 00 00 07 00 00 00 1e',
+  joinRoom: 'e2 07 02 02 01 00 00 00 05 00 6c 6f 62 62 79',
+  roomJoined: 'e2 07 02 03 02 00 00 00 03 00 00 00',
+  leaveRoom: 'e2 07 02 04 03 00 00 00',
+  input: 'e2 07 02 05 00 00 00 00 00 00 c0 3f 00 00 10 c0 00 00 e0 3f',
+  action: 'e2 07 02 06 04 00 00 00 09 00 0c 00 00 00',
+  chat: 'e2 07 02 0c 05 00 00 00 05 00 67 67 20 77 70',
+  custom: 'e2 07 02 0d 0b 00 00 00 4d 00 04 00 01 02 03 ff',
   stateDelta:
-    'e2 07 01 07 00 00 00 00 00 04 00 00 03 00 01 00 00 00 07 00 00 40 41 00 00 80 40 00 00 00 00 00 00 00 00 00 00 00 3f 02 00 00 00 02 00 00 00 00 00 00 80 3f 03 00 00 00 05 00 00 08 c1 00 00 50 40 db 0f c9 40',
-  evJoined: 'e2 07 01 08 06 00 00 00 00 01 00 00 00 02 00 00 00',
-  evLeft: 'e2 07 01 08 07 00 00 00 01 01 00 00 00 02 00 00 00 01',
-  evAction: 'e2 07 01 08 08 00 00 00 02 01 00 00 00 02 00 00 00 05 00 03 00 00 00',
-  evChat: 'e2 07 01 08 09 00 00 00 03 01 00 00 00 02 00 00 00 0d 00 68 c3 a9 6c 6c 6f 20 77 c3 b6 72 6c 64',
-  evCustom: 'e2 07 01 08 0a 00 00 00 04 01 00 00 00 02 00 00 00 4d 00 04 00 01 02 03 ff',
-  ping: 'e2 07 01 09 00 00 00 00 ff ff ff ff ff ff ff ff',
-  pong: 'e2 07 01 0a 00 00 00 00 00 00 00 00 00 00 00 00',
-  ack: 'e2 07 01 0b 00 00 00 00 63 00 00 00 0b 00 00 00',
+    'e2 07 02 07 00 00 00 00 00 04 00 00 03 00 01 00 00 00 07 00 00 40 41 00 00 80 40 00 00 00 00 00 00 00 00 00 00 00 3f 02 00 00 00 02 00 00 00 00 00 00 80 3f 03 00 00 00 05 00 00 08 c1 00 00 50 40 db 0f c9 40',
+  evJoined: 'e2 07 02 08 06 00 00 00 00 01 00 00 00 02 00 00 00',
+  evLeft: 'e2 07 02 08 07 00 00 00 01 01 00 00 00 02 00 00 00 01',
+  evAction: 'e2 07 02 08 08 00 00 00 02 01 00 00 00 02 00 00 00 05 00 03 00 00 00',
+  evChat: 'e2 07 02 08 09 00 00 00 03 01 00 00 00 02 00 00 00 0d 00 68 c3 a9 6c 6c 6f 20 77 c3 b6 72 6c 64',
+  evCustom: 'e2 07 02 08 0a 00 00 00 04 01 00 00 00 02 00 00 00 4d 00 04 00 01 02 03 ff',
+  ping: 'e2 07 02 09 00 00 00 00 ff ff ff ff ff ff ff ff',
+  pong: 'e2 07 02 0a 00 00 00 00 00 00 00 00 00 00 00 00',
+  ack: 'e2 07 02 0b 00 00 00 00 63 00 00 00 0b 00 00 00',
 };
 
 describe('encode: bit-exact against Rust vectors', () => {
@@ -173,7 +173,7 @@ describe('decode: error parity with the Rust codec', () => {
     }
   };
 
-  it('TooShort', () => expectCode(hex('e2 07 01 00'), 'TooShort'));
+  it('TooShort', () => expectCode(hex('e2 07 02 00'), 'TooShort'));
   it('BadMagic', () => expectCode(hex(V.hello).map((b, i) => (i === 0 ? 0x00 : b)), 'BadMagic'));
   it('UnsupportedVersion', () => expectCode(hex(V.hello).map((b, i) => (i === 2 ? 9 : b)), 'UnsupportedVersion'));
   it('UnknownMessageType', () => expectCode(hex(V.hello).map((b, i) => (i === 3 ? 99 : b)), 'UnknownMessageType'));
@@ -188,11 +188,12 @@ describe('decode: error parity with the Rust codec', () => {
   });
   it('InvalidUtf8', () => {
     // Chat with length 2 containing an orphan continuation byte.
-    expectCode(hex('e2 07 01 0c 00 00 00 00 02 00 c3 28'), 'InvalidUtf8');
+    expectCode(hex('e2 07 02 0c 00 00 00 00 02 00 c3 28'), 'InvalidUtf8');
   });
   it('delta mask outside F_ALL is rejected', () => {
-    // One delta with mask 0b1000.
-    expectCode(hex('e2 07 01 07 00 00 00 00 00 00 00 00 01 00 00 00 00 00 08'), 'UnknownMessageType');
+    // One delta with mask 0b1000_0000 (bit 7, beyond F_ALL).
+    // Header(8) + tick(4) + count=1(2) + peer=1(4) + mask=0x80(1) = 19 bytes
+    expectCode(hex('e2 07 02 07 00 00 00 00 00 00 00 00 01 00 01 00 00 00 80'), 'UnknownMessageType');
   });
 });
 
@@ -211,5 +212,83 @@ describe('isAcked: cumulative bitmask semantics', () => {
     // Wrapping arithmetic: seq 0xffffffff sits at bit 1 of ackSeq 0.
     expect(isAcked(0, 0b11, 0xffffffff)).toBe(true);
     expect(isAcked(0, 0b01, 0xffffffff)).toBe(false);
+  });
+});
+
+describe('3D state delta round-trip', () => {
+  it('encodes and decodes 3D fields (pos3d, vel3d, rotation, scale)', () => {
+    const msg = {
+      type: 'stateDelta' as const,
+      snapshot: {
+        tick: 500,
+        deltas: [
+          {
+            peer: 10,
+            mask: 0b0111_1111, // F_ALL
+            pos: { x: 1, y: 2 },
+            vel: { x: 0.5, y: -0.5 },
+            facing: 1.0,
+            pos3d: { x: 1, y: 5, z: 2 },
+            vel3d: { x: 0.5, y: 10, z: -0.5 },
+            rotation: { x: 0, y: 0.707, z: 0, w: 0.707 },
+            scale: { x: 2, y: 2, z: 2 },
+          },
+          {
+            peer: 11,
+            mask: 0b0000_1000, // F_POS3D only
+            pos3d: { x: 10, y: 20, z: 30 },
+          },
+          {
+            peer: 12,
+            mask: 0b0010_0000, // F_ROTATION only
+            rotation: { x: 0, y: 0, z: 0.383, w: 0.924 },
+          },
+        ],
+      },
+    };
+    const out = buf();
+    const len = encode(msg, 0, out);
+    const { msg: decoded } = decode(out.subarray(0, len));
+    expect(decoded.type).toBe('stateDelta');
+    if (decoded.type !== 'stateDelta') return;
+    const snap = decoded.snapshot;
+    expect(snap.tick).toBe(500);
+    expect(snap.deltas).toHaveLength(3);
+    // Full 3D delta
+    expect(snap.deltas[0].pos3d).toEqual({ x: 1, y: 5, z: 2 });
+    expect(snap.deltas[0].vel3d).toEqual({ x: 0.5, y: 10, z: -0.5 });
+    expect(snap.deltas[0].rotation!.y).toBeCloseTo(0.707, 3);
+    expect(snap.deltas[0].scale).toEqual({ x: 2, y: 2, z: 2 });
+    // POS3D-only delta
+    expect(snap.deltas[1].pos3d).toEqual({ x: 10, y: 20, z: 30 });
+    expect(snap.deltas[1].rotation).toBeUndefined();
+    // ROTATION-only delta
+    expect(snap.deltas[2].rotation!.z).toBeCloseTo(0.383, 3);
+    expect(snap.deltas[2].pos3d).toBeUndefined();
+  });
+
+  it('2D-only deltas still decode correctly (backward compatible)', () => {
+    const msg = {
+      type: 'stateDelta' as const,
+      snapshot: {
+        tick: 100,
+        deltas: [
+          { peer: 1, mask: 0b0111, pos: { x: 5, y: 6 }, vel: { x: 1, y: 0 }, facing: 0.5 },
+        ],
+      },
+    };
+    const out = buf();
+    const len = encode(msg, 0, out);
+    const { msg: decoded } = decode(out.subarray(0, len));
+    expect(decoded.type).toBe('stateDelta');
+    if (decoded.type !== 'stateDelta') return;
+    const d = decoded.snapshot.deltas[0];
+    expect(d.pos).toEqual({ x: 5, y: 6 });
+    expect(d.vel).toEqual({ x: 1, y: 0 });
+    expect(d.facing).toBe(0.5);
+    expect(d.pos3d).toBeUndefined();
+    expect(d.vel3d).toBeUndefined();
+    expect(d.rotation).toBeUndefined();
+    expect(d.scale).toBeUndefined();
   });
 });

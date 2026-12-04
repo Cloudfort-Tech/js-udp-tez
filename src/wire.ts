@@ -22,7 +22,11 @@ import {
   F_ALL,
   F_FACING,
   F_POS,
+  F_POS3D,
+  F_ROTATION,
+  F_SCALE,
   F_VEL,
+  F_VEL3D,
   LeaveReason,
   PlayerDelta,
   TezDecodeError,
@@ -31,7 +35,11 @@ import {
 } from './types.js';
 
 export const MAGIC = 0x07e2;
-export const VERSION = 1;
+/// Current wire version. v2 adds RoomRedirect for clustering;
+/// decoders stay backward-compatible with v1 payloads.
+export const VERSION = 2;
+/// Oldest wire version this codec still accepts.
+export const MIN_VERSION = 1;
 export const HEADER_LEN = 8;
 /** Safe default datagram size; fits comfortably under typical MTUs. */
 export const MAX_PACKET = 1200;
@@ -52,6 +60,7 @@ const T_PONG = 10;
 const T_ACK = 11;
 const T_CHAT = 12;
 const T_CUSTOM = 13;
+const T_ROOM_REDIRECT = 14;
 
 const EV_JOINED = 0;
 const EV_LEFT = 1;
@@ -103,6 +112,17 @@ class Writer {
   vec2(x: number, y: number): void {
     this.f32(x);
     this.f32(y);
+  }
+  vec3(x: number, y: number, z: number): void {
+    this.f32(x);
+    this.f32(y);
+    this.f32(z);
+  }
+  quat(x: number, y: number, z: number, w: number): void {
+    this.f32(x);
+    this.f32(y);
+    this.f32(z);
+    this.f32(w);
   }
   bytes16(data: Uint8Array): void {
     if (data.length > 0xffff) {
@@ -179,6 +199,19 @@ class Reader {
     const y = this.f32();
     return { x, y };
   }
+  vec3(): { x: number; y: number; z: number } {
+    const x = this.f32();
+    const y = this.f32();
+    const z = this.f32();
+    return { x, y, z };
+  }
+  quat(): { x: number; y: number; z: number; w: number } {
+    const x = this.f32();
+    const y = this.f32();
+    const z = this.f32();
+    const w = this.f32();
+    return { x, y, z, w };
+  }
   bytes16(): Uint8Array {
     const len = this.u16();
     this.need(len);
@@ -228,6 +261,9 @@ export function encode(msg: TezMessage, seq: number, out: Uint8Array): number {
     case 'roomJoined':
       w.u32(msg.room);
       break;
+    case 'roomRedirect':
+      w.str16(msg.addr);
+      break;
     case 'leaveRoom':
       break;
     case 'input':
@@ -255,6 +291,10 @@ export function encode(msg: TezMessage, seq: number, out: Uint8Array): number {
         if (d.pos) w.vec2(d.pos.x, d.pos.y);
         if (d.vel) w.vec2(d.vel.x, d.vel.y);
         if (d.facing !== undefined) w.f32(d.facing);
+        if (d.pos3d) w.vec3(d.pos3d.x, d.pos3d.y, d.pos3d.z);
+        if (d.vel3d) w.vec3(d.vel3d.x, d.vel3d.y, d.vel3d.z);
+        if (d.rotation) w.quat(d.rotation.x, d.rotation.y, d.rotation.z, d.rotation.w);
+        if (d.scale) w.vec3(d.scale.x, d.scale.y, d.scale.z);
       }
       break;
     }
@@ -286,7 +326,7 @@ export function decode(buf: Uint8Array, len: number = buf.length): Decoded {
 
   if (r.u16() !== MAGIC) throw new TezDecodeError('BadMagic');
   const version = r.u8();
-  if (version !== VERSION) throw new TezDecodeError('UnsupportedVersion', version);
+  if (version < MIN_VERSION || version > VERSION) throw new TezDecodeError('UnsupportedVersion', version);
   const msgType = r.u8();
   const seq = r.u32();
 
@@ -303,6 +343,9 @@ export function decode(buf: Uint8Array, len: number = buf.length): Decoded {
       break;
     case T_ROOM_JOINED:
       msg = { type: 'roomJoined', room: r.u32() };
+      break;
+    case T_ROOM_REDIRECT:
+      msg = { type: 'roomRedirect', addr: r.str16() };
       break;
     case T_LEAVE_ROOM:
       msg = { type: 'leaveRoom' };
@@ -329,8 +372,12 @@ export function decode(buf: Uint8Array, len: number = buf.length): Decoded {
         const pos = mask & F_POS ? r.vec2() : undefined;
         const vel = mask & F_VEL ? r.vec2() : undefined;
         const facing = mask & F_FACING ? r.f32() : undefined;
+        const pos3d = mask & F_POS3D ? r.vec3() : undefined;
+        const vel3d = mask & F_VEL3D ? r.vec3() : undefined;
+        const rotation = mask & F_ROTATION ? r.quat() : undefined;
+        const scale = mask & F_SCALE ? r.vec3() : undefined;
         if (mask & ~F_ALL) throw new TezDecodeError('UnknownMessageType', msgType);
-        deltas[i] = { peer, mask, pos, vel, facing };
+        deltas[i] = { peer, mask, pos, vel, facing, pos3d, vel3d, rotation, scale };
       }
       msg = { type: 'stateDelta', snapshot: { tick, deltas } };
       break;
@@ -365,6 +412,8 @@ function msgTypeOf(msg: TezMessage): number {
       return T_JOIN_ROOM;
     case 'roomJoined':
       return T_ROOM_JOINED;
+    case 'roomRedirect':
+      return T_ROOM_REDIRECT;
     case 'leaveRoom':
       return T_LEAVE_ROOM;
     case 'input':

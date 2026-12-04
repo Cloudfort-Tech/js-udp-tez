@@ -26,3 +26,37 @@ export interface TezTransport {
   /** Largest datagram this transport will carry (protocol cap: 1200). */
   readonly mtu: number;
 }
+
+/**
+ * Parsed redirect/reconnect target, from a wire `RoomRedirect` addr
+ * (`host:port`, IPv6 bracketed form supported).
+ */
+export interface TezTransportTarget {
+  host: string;
+  port: number;
+  /** The raw `host:port` string as received on the wire. */
+  addr: string;
+}
+
+/**
+ * Optional transport capability: tear the underlying channel down and
+ * bring a fresh one up, optionally pointed at a new target. Transports
+ * that implement this let `TezClient` follow `RoomRedirect` hops and
+ * reconnect without an app-supplied `createTransport` factory
+ * (`UdpTransport` retargets, `WebSocketTunnelTransport` re-dials).
+ */
+export interface TezReopenableTransport extends TezTransport {
+  reopen(target?: TezTransportTarget): void | Promise<void>;
+}
+
+/** Structural check for the optional `reopen()` capability. */
+export function isReopenableTransport(t: TezTransport): t is TezReopenableTransport {
+  return typeof (t as Partial<TezReopenableTransport>).reopen === 'function';
+}
+
+/** Structural check for the WS-tunnel control channel (`sendControl`). */
+export function isControlCapableTransport(t: TezTransport): t is TezTransport & {
+  sendControl(json: string): void;
+} {
+  return typeof (t as { sendControl?: unknown }).sendControl === 'function';
+}

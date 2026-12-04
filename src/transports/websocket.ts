@@ -97,6 +97,30 @@ export class WebSocketTunnelTransport implements TezTransport {
     ws.send(data);
   }
 
+  /**
+   * Drop the current socket and re-dial the same tunnel URL: one fresh
+   * engine session behind the bridge. Used by `TezClient` to recover
+   * after a transport close; a redirect through a bridge is handled via
+   * the `sendControl` repoint message instead, so `target` is ignored.
+   * Implements the optional `TezReopenableTransport` capability.
+   */
+  async reopen(): Promise<void> {
+    const ws = this.ws;
+    this.ws = null;
+    this.closed = false;
+    if (ws) {
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
+      try {
+        ws.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    await this.connect();
+  }
+
   /** Send a control-channel (text) frame to the bridge. */
   sendControl(json: string): void {
     const ws = this.ws;

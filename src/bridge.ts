@@ -5,6 +5,13 @@
  * own ephemeral UDP socket to the engine, and binary frames are relayed
  * 1:1 as raw datagrams. The bridge never decodes the protocol — clients
  * speak Tez end-to-end, so every SDK feature works through it unchanged.
+ * The single exception is redirect awareness: when a `TezClient` follows
+ * a `RoomRedirect`, it sends a text control frame
+ * `{"type":"tez:repoint","addr":"host:port"}` on its tunnel and the
+ * bridge re-binds that connection's UDP leg to the new node, so browser
+ * clients hop between clustered engines transparently. Set
+ * `redirectAware: false` to disable (the frame then reaches the
+ * application control handler untouched).
  *
  * Text frames form an out-of-band control channel (JSON) for application
  * glue that lives outside the engine's protocol (room discovery, lobby
@@ -16,7 +23,58 @@
 
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { parseTezAddr } from './client.js';
+import type { TezTransport, TezTransportTarget } from './transport.js';
 import { UdpTransport } from './transports/udp.js';
+
+/** The per-connection UDP leg, with the optional retarget capability. */
+export type TunnelUdp = TezTransport & {
+  reopen?: (target?: TezTransportTarget) => void | Promise<void>;
+};
+
+/** Recognize the SDK's tunnel repoint control message. */
+export function isRepointMessage(parsed: unknown): parsed is { type: 'tez:repoint'; addr: string } {
+  return (
+    !!parsed &&
+    typeof parsed === 'object' &&
+    (parsed as { type?: unknown }).type === 'tez:repoint' &&
+    typeof (parsed as { addr?: unknown }).addr === 'string'
+  );
+}
+
+/**
+ * Re-bind a tunnel's UDP leg to a redirect `host:port` target and answer
+ * on the control channel with `{type:'tez:repoint', addr, ok, error?}`.
+ * Exported for tests; used by `TezBridge.attach` per connection.
+ */
+export async function applyRepoint(
+  udp: TunnelUdp,
+  addr: string,
+  reply: (msg: unknown) => void,
+): Promise<boolean> {
+  const target = parseTezAddr(addr);
+  if (!target) {
+    reply({ type: 'tez:repoint', addr, ok: false, error: 'bad_addr' });
+    return false;
+  }
+  if (typeof udp.reopen !== 'function') {
+    reply({ type: 'tez:repoint', addr, ok: false, error: 'unsupported' });
+    return false;
+  }
+  try {
+    await udp.reopen(target);
+    reply({ type: 'tez:repoint', addr: target.addr, ok: true });
+    return true;
+  } catch (e) {
+    reply({
+      type: 'tez:repoint',
+      addr,
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    });
+    return false;
+  }
+}
 
 export interface TezBridgeOptions {
   /** Tez engine host. */
@@ -35,6 +93,15 @@ export interface TezBridgeOptions {
   standaloneHost?: string;
   /** Maximum datagram bytes accepted per frame (protocol cap: 1400). */
   maxDatagramBytes?: number;
+  /**
+   * Handle `{"type":"tez:repoint","addr":…}` control frames by re-binding
+   * the connection's UDP leg to the redirect target (default true).
+   */
+  redirectAware?: boolean;
+  /**
+   * Test seam: override the per-connection UDP transport factory.
+   */
+  createUdp?: (target: { host: string; port: number }) => TunnelUdp;
 }
 
 export interface BridgeClient {
@@ -53,11 +120,13 @@ export class TezBridge {
   private closeCb: ((client: BridgeClient) => void) | null = null;
   private readonly opts: TezBridgeOptions;
   private readonly maxDatagram: number;
+  private readonly redirectAware: boolean;
   private ready: Promise<void> | null = null;
 
   constructor(options: TezBridgeOptions) {
     this.opts = options;
     this.maxDatagram = options.maxDatagramBytes ?? 1400;
+    this.redirectAware = options.redirectAware ?? true;
     this.ready = this.init();
   }
 
@@ -88,7 +157,9 @@ export class TezBridge {
   }
 
   private async attach(ws: any): Promise<void> {
-    const udp = new UdpTransport({ host: this.opts.host, port: this.opts.port });
+    const udp = this.opts.createUdp
+      ? this.opts.createUdp({ host: this.opts.host, port: this.opts.port })
+      : new UdpTransport({ host: this.opts.host, port: this.opts.port });
     let closed = false;
     const teardown = () => {
       if (closed) return;
@@ -143,6 +214,10 @@ export class TezBridge {
         try {
           parsed = JSON.parse(text);
         } catch {
+          return;
+        }
+        if (this.redirectAware && isRepointMessage(parsed)) {
+          void applyRepoint(udp, parsed.addr, (msg) => client.sendControl(msg));
           return;
         }
         this.controlCb?.(client, parsed);

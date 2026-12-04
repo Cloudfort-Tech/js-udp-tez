@@ -265,7 +265,17 @@ describe('TezClient receive path', () => {
         type: 'stateDelta',
         snapshot: {
           tick: 100,
-          deltas: [{ peer: 7, mask: F_ALL, pos: { x: 3, y: 4 }, vel: { x: 1, y: 0 }, facing: 0.25 }],
+          deltas: [{
+            peer: 7,
+            mask: F_ALL,
+            pos: { x: 3, y: 4 },
+            vel: { x: 1, y: 0 },
+            facing: 0.25,
+            pos3d: { x: 3, y: 0, z: 4 },
+            vel3d: { x: 1, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0, w: 1 },
+            scale: { x: 1, y: 1, z: 1 },
+          }],
         },
       },
       0,

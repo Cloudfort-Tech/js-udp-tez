@@ -14,6 +14,14 @@
  *   message immediately) — an improvement over the reference clients.
  * - Pings flow every ~2 s; the server evicts peers silent for 10 s.
  * - JoinRoom retries on timeout (the server only rejects full rooms).
+ * - `RoomRedirect` is followed transparently (parity with the Rust
+ *   `ClientPhase::Redirecting`): the transport rebinds to the new node,
+ *   the handshake restarts from scratch, and the remembered room is
+ *   re-joined automatically. Loops are cut off after `maxRedirects` hops.
+ * - Server silence / transport loss triggers reconnect with exponential
+ *   backoff (`reconnectMax` attempts, `reconnectDelayMs` base) and a
+ *   full re-handshake + auto rejoin; exhaustion surfaces as
+ *   `disconnected { reason: ReconnectFailed }`.
  *
  * The client is transport-agnostic and game-agnostic: the authoritative
  * state model is the engine's planar pos/vel/facing, exposed raw through
@@ -25,7 +33,12 @@ import { AckTracker } from './ack.js';
 import { tryDecodeEnvelope } from './data.js';
 import { Emitter } from './emitter.js';
 import { TezLocalPredictor } from './predictor.js';
-import type { TezTransport } from './transport.js';
+import {
+  isControlCapableTransport,
+  isReopenableTransport,
+  type TezTransport,
+  type TezTransportTarget,
+} from './transport.js';
 import {
   LeaveReason,
   TezClientState,
@@ -63,6 +76,42 @@ export interface TezClientConfig {
   retransmitIntervalMs?: number;
   /** Reliable retransmission budget per message. Default 8. */
   maxRetransmits?: number;
+  /**
+   * Consecutive `RoomRedirect` hops tolerated before the client gives up
+   * with `disconnected { reason: RedirectLoop }`. Parity with the Rust
+   * `max_redirects`. Default 4. The counter resets on every successful
+   * room join (and on a fresh `connect()`).
+   */
+  maxRedirects?: number;
+  /**
+   * Realtime protocol to the engine. `'udp'` (default) speaks raw datagrams
+   * directly to `host:port`; `'ws'` tunnels the same binary frames over a
+   * WebSocket `TezBridge` (TCP — survives restrictive networks and works in
+   * browsers). Only meaningful for the `@tez/sdk/node` factory helpers.
+   */
+  protocol?: 'udp' | 'ws';
+  /**
+   * Bridge URL used when `protocol === 'ws'` (e.g.
+   * `wss://tez.cloudfort.ir/tez`). Defaults to `ws://<host>:<port>/tez`.
+   */
+  bridgeUrl?: string;
+  /**
+   * Transport factory used when the client must rebind to a new node
+   * (redirect hop) or re-open after a connection loss. Node apps can
+   * leave it unset — `UdpTransport.reopen()` retargets in place; browser
+   * tunnel apps can leave it unset too — the client asks the `TezBridge`
+   * to re-point its UDP leg over the WS control channel. Provide it for
+   * exotic setups (e.g. map `addr` to a per-node bridge URL).
+   */
+  createTransport?: (target: TezTransportTarget) => TezTransport | Promise<TezTransport>;
+  /**
+   * Reconnect attempts allowed per connection-loss episode before
+   * `disconnected { reason: ReconnectFailed }`. 0 disables reconnect
+   * (server silence then ends the session, like SDK ≤ 0.1.12). Default 3.
+   */
+  reconnectMax?: number;
+  /** Base reconnect backoff; attempt N waits `base * 2^(N-1)` ms. Default 500. */
+  reconnectDelayMs?: number;
   /** Log connect/disconnect/error transitions. */
   debug?: boolean;
 }
@@ -73,6 +122,10 @@ export interface TezClientEvents extends Record<string, unknown> {
   joinFailed: { name: string };
   leftRoom: { room: RoomId; name: string };
   disconnected: { reason: TezDisconnectReason; detail?: string };
+  /** Room lives on another node; the transport is rebinding to `addr`. */
+  redirected: { addr: string };
+  /** A reconnect attempt (1-based) started after silence/transport loss. */
+  reconnecting: { attempt: number };
   playerJoined: { peer: PeerId };
   playerLeft: { peer: PeerId; reason: LeaveReason };
   action: { peer: PeerId; kind: number; target: PeerId };
@@ -105,6 +158,9 @@ const DEFAULTS = {
   joinAttempts: 3,
   retransmitIntervalMs: 200,
   maxRetransmits: 8,
+  maxRedirects: 4,
+  reconnectMax: 3,
+  reconnectDelayMs: 500,
 };
 
 const TIMER_INTERVAL_MS = 50;
@@ -115,11 +171,16 @@ export class TezClient extends Emitter<TezClientEvents> {
   /** Optional local-player movement predictor. */
   readonly predictor = new TezLocalPredictor();
 
-  private readonly cfg: Required<Omit<TezClientConfig, 'room' | 'debug'>> & {
+  private readonly cfg: Required<
+    Omit<TezClientConfig, 'room' | 'debug' | 'createTransport' | 'protocol' | 'bridgeUrl'>
+  > & {
     room?: string;
     debug: boolean;
+    protocol: 'udp' | 'ws';
+    bridgeUrl?: string;
+    createTransport?: (target: TezTransportTarget) => TezTransport | Promise<TezTransport>;
   };
-  private readonly transport: TezTransport;
+  private transport: TezTransport;
   private readonly t0 = nowSec();
   private readonly sendBuf = new Uint8Array(MAX_PACKET);
   private readonly ackTracker = new AckTracker();
@@ -143,6 +204,18 @@ export class TezClient extends Emitter<TezClientEvents> {
   private pendingRoomName: string | null = null;
   private joinedRoomId: RoomId = 0;
   private joinedRoomName: string | null = null;
+
+  // Redirect/reconnect machinery (parity with driver.rs redirects/attempt).
+  private redirectHops = 0;
+  private redirectStartedAt = -1;
+  private reconnectAttempt = 0;
+  private reconnectDueAt = -1;
+  /** Last redirect target — reused for reconnect rebinds. */
+  private currentTarget: TezTransportTarget | null = null;
+  /** True while a transport rebind/reopen is in flight (mutes close→reconnect). */
+  private rebinding = false;
+  /** Bumped per rebind/reconnect so superseded async paths bail out. */
+  private rebindToken = 0;
 
   private connectResolve: ((v: { peerId: PeerId; tickRate: number }) => void) | null = null;
   private connectReject: ((e: Error) => void) | null = null;
@@ -173,6 +246,12 @@ export class TezClient extends Emitter<TezClientEvents> {
       joinAttempts: config.joinAttempts ?? DEFAULTS.joinAttempts,
       retransmitIntervalMs: config.retransmitIntervalMs ?? DEFAULTS.retransmitIntervalMs,
       maxRetransmits: config.maxRetransmits ?? DEFAULTS.maxRetransmits,
+      maxRedirects: config.maxRedirects ?? DEFAULTS.maxRedirects,
+      reconnectMax: config.reconnectMax ?? DEFAULTS.reconnectMax,
+      reconnectDelayMs: config.reconnectDelayMs ?? DEFAULTS.reconnectDelayMs,
+      createTransport: config.createTransport,
+      protocol: config.protocol ?? 'udp',
+      bridgeUrl: config.bridgeUrl,
       room: config.room,
       debug: config.debug ?? false,
     };
@@ -215,11 +294,14 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.running = true;
     this.connectStartedAt = this.networkTime;
     this.lastServerPacketAt = this.connectStartedAt;
+    this.redirectHops = 0;
+    this.reconnectAttempt = 0;
+    this.reconnectDueAt = -1;
+    this.rebinding = false;
+    this.currentTarget = null;
 
     this.transport.onDatagram((data, len) => this.onDatagram(data, len));
-    this.transport.onClose((err) => {
-      if (this.running) this.failInternal(TezDisconnectReason.TransportError, err?.message ?? 'transport closed');
-    });
+    this.transport.onClose((err) => this.handleTransportClose(err));
 
     try {
       await this.transport.connect();
@@ -393,6 +475,25 @@ export class TezClient extends Emitter<TezClientEvents> {
           if (isAcked(msg.seq, msg.bitmask, pendingSeq)) this.pendingReliable.delete(pendingSeq);
         }
         break;
+      case 'roomRedirect': {
+        // Transparent clustering hop (driver.rs RoomRedirect): budget the
+        // consecutive hops, then rebind the transport and re-handshake.
+        this.redirectHops++;
+        if (this.redirectHops > this.cfg.maxRedirects) {
+          this.failInternal(
+            TezDisconnectReason.RedirectLoop,
+            `exceeded ${this.cfg.maxRedirects} redirect hops`,
+          );
+          return;
+        }
+        const addr = msg.addr;
+        this.log(`room redirect -> ${addr} (hop ${this.redirectHops})`);
+        this.state = TezClientState.Redirecting;
+        this.redirectStartedAt = this.networkTime;
+        this.emit('redirected', { addr });
+        void this.rebindTransport(addr);
+        break;
+      }
       default:
         break; // Hello/JoinRoom/etc. are client->server only; ignore.
     }
@@ -404,7 +505,15 @@ export class TezClient extends Emitter<TezClientEvents> {
     this._tickRate = tickRate;
     this.lastServerPacketAt = now;
     this.state = TezClientState.Connected;
-    this.log(`connected as peer ${peerId} (tick rate ${tickRate}/s)`);
+    // The session recovered — a future loss gets a fresh attempt budget.
+    this.reconnectAttempt = 0;
+    this.rebindToken++; // cancel any stale async rebind/reconnect path
+    this.rebinding = false;
+    // Fresh Welcome = fresh reliable sequence space (driver.rs).
+    this.ackTracker.reset();
+    this.log(this.redirectHops > 0
+      ? `re-handshaked as peer ${peerId} after ${this.redirectHops} redirect hop(s)`
+      : `connected as peer ${peerId} (tick rate ${tickRate}/s)`);
 
     const resolve = this.connectResolve;
     this.connectResolve = null;
@@ -412,16 +521,23 @@ export class TezClient extends Emitter<TezClientEvents> {
     resolve?.({ peerId, tickRate });
     this.emit('connected', { peerId, tickRate });
 
+    // want_room parity: the remembered room survives redirects/reconnects
+    // and is re-joined automatically (pendingRoomName is kept across
+    // joins precisely for this path).
     if (this.pendingRoomName !== null) this.sendJoin();
   }
 
   private handleRoomJoined(room: RoomId): void {
-    const name = this.pendingRoomName ?? '';
+    const name = this.pendingRoomName ?? this.joinedRoomName ?? '';
     this.joinedRoomId = room;
     this.joinedRoomName = name;
-    this.pendingRoomName = null;
+    // want_room parity: keep pendingRoomName so a later redirect/reconnect
+    // re-joins this room automatically; leaveRoom() clears it.
     this.joinSentAt = -1;
     this.joinAttemptCount = 0;
+    // A confirmed join ends the redirect/reconnect episode: counters reset.
+    this.redirectHops = 0;
+    this.reconnectAttempt = 0;
     this.world.clear();
     this.state = TezClientState.JoinedRoom;
     this.log(`joined room '${name}' (id ${room})`);
@@ -496,13 +612,39 @@ export class TezClient extends Emitter<TezClientEvents> {
       return;
     }
 
+    if (this.state === TezClientState.Redirecting) {
+      // Rebind in flight; if its async path never lands, give up politely.
+      if (now - this.redirectStartedAt > this.cfg.handshakeTimeoutMs / 1000) {
+        this.failInternal(
+          TezDisconnectReason.RedirectUnsupported,
+          `transport rebind to redirect target did not complete`,
+        );
+      }
+      return;
+    }
+
+    if (this.state === TezClientState.Reconnecting) {
+      if (this.reconnectDueAt >= 0 && now >= this.reconnectDueAt) {
+        this.reconnectDueAt = -1;
+        void this.attemptReconnect();
+      }
+      return;
+    }
+
     if (this.state < TezClientState.Connected) return;
 
     if (now - this.lastServerPacketAt > this.cfg.serverSilenceTimeoutMs / 1000) {
-      this.failInternal(
-        TezDisconnectReason.ServerSilence,
-        `no packets for ${Math.round(this.cfg.serverSilenceTimeoutMs / 1000)}s`,
-      );
+      if (this.cfg.reconnectMax > 0 && this.reconnectAttempt < this.cfg.reconnectMax) {
+        // driver.rs start_reconnect: reset the session, announce the
+        // loss, back off, then re-open + full re-handshake.
+        this.log(`server silent for ${Math.round(this.cfg.serverSilenceTimeoutMs / 1000)}s — reconnecting`);
+        this.startReconnect();
+      } else {
+        this.failInternal(
+          TezDisconnectReason.ServerSilence,
+          `no packets for ${Math.round(this.cfg.serverSilenceTimeoutMs / 1000)}s`,
+        );
+      }
       return;
     }
 
@@ -563,6 +705,183 @@ export class TezClient extends Emitter<TezClientEvents> {
       clearInterval(this.timer);
       this.timer = null;
     }
+  }
+
+  // ── redirect / reconnect machinery ──────────────────────────────────────
+
+  private handleTransportClose(err?: Error): void {
+    if (!this.running || this.rebinding) return;
+    if (this.state === TezClientState.Redirecting || this.state === TezClientState.Reconnecting) {
+      return; // the rebind/reconnect path owns the transport lifecycle now
+    }
+    const wasConnected =
+      this.state === TezClientState.Connected || this.state === TezClientState.JoinedRoom;
+    if (wasConnected && this.cfg.reconnectMax > 0 && this.reconnectAttempt < this.cfg.reconnectMax) {
+      this.log(`transport closed (${err?.message ?? 'no error'}) — reconnecting`);
+      this.startReconnect();
+    } else {
+      this.failInternal(TezDisconnectReason.TransportError, err?.message ?? 'transport closed');
+    }
+  }
+
+  /**
+   * Follow a `RoomRedirect` hop (driver.rs Redirecting → transport
+   * re-handshake). Order of mechanisms:
+   * 1. app `createTransport` factory (Node/browser custom bridges),
+   * 2. tunnel control-channel repoint (`sendControl` → TezBridge re-binds
+   *    its UDP leg; the WS leg stays up),
+   * 3. in-place `reopen(target?)` capability (`UdpTransport`),
+   * 4. last resort: `close()` + `connect()` on the same instance.
+   * If none works → `disconnected { reason: RedirectUnsupported }`.
+   */
+  private async rebindTransport(addr: string): Promise<void> {
+    const token = ++this.rebindToken;
+    const target = parseTezAddr(addr);
+    if (!target) {
+      this.failInternal(
+        TezDisconnectReason.RedirectUnsupported,
+        `cannot parse redirect addr '${addr}'`,
+      );
+      return;
+    }
+    this.currentTarget = target;
+    this.rebinding = true;
+    try {
+      if (this.cfg.createTransport) {
+        const next = await this.cfg.createTransport(target);
+        if (!this.isLive(token)) return;
+        await this.attachTransport(next, token);
+      } else if (isControlCapableTransport(this.transport)) {
+        // Browser WS tunnel through TezBridge: ask the bridge to re-point
+        // its UDP leg. Frames are ordered per connection, so the Hello
+        // sent right after arrives behind the repoint control frame.
+        this.transport.sendControl(JSON.stringify({ type: 'tez:repoint', addr: target.addr }));
+      } else if (isReopenableTransport(this.transport)) {
+        await this.transport.reopen(target);
+      } else {
+        this.transport.close();
+        await this.transport.connect();
+      }
+    } catch (e) {
+      if (!this.isLive(token)) return;
+      this.rebinding = false;
+      this.failInternal(
+        TezDisconnectReason.RedirectUnsupported,
+        `transport rebind to '${addr}' failed: ${e instanceof Error ? e.message : String(e)}`,
+      );
+      return;
+    }
+    if (!this.isLive(token)) return;
+    this.startHandshakeAfterRebind();
+  }
+
+  /** Connection loss: enter Reconnecting and schedule attempt #1. */
+  private startReconnect(): void {
+    this.resetSession();
+    this.state = TezClientState.Reconnecting;
+    this.reconnectAttempt = 0;
+    this.rebindToken++; // supersede any in-flight redirect rebind
+    this.rebinding = true; // mute the close callback of the socket we drop
+    this.transport.close();
+    this.rebinding = false;
+    this.scheduleReconnectAttempt();
+  }
+
+  /** Bump the attempt, emit `reconnecting`, arm the exponential backoff. */
+  private scheduleReconnectAttempt(): void {
+    this.reconnectAttempt++;
+    const baseMs = Math.max(0, this.cfg.reconnectDelayMs);
+    const delayMs = Math.min(baseMs * 2 ** (this.reconnectAttempt - 1), 2 ** 31 - 1);
+    this.reconnectDueAt = this.networkTime + delayMs / 1000;
+    this.log(`reconnect attempt ${this.reconnectAttempt} in ${delayMs}ms`);
+    this.emit('reconnecting', { attempt: this.reconnectAttempt });
+  }
+
+  /** Backoff elapsed: re-open the transport and restart the handshake. */
+  private async attemptReconnect(): Promise<void> {
+    if (!this.running || this.state !== TezClientState.Reconnecting) return;
+    const token = ++this.rebindToken;
+    this.rebinding = true;
+    let failure: string | null = null;
+    try {
+      if (this.cfg.createTransport && this.currentTarget) {
+        const next = await this.cfg.createTransport(this.currentTarget);
+        if (!this.isLive(token)) return;
+        await this.attachTransport(next, token);
+      } else if (isReopenableTransport(this.transport)) {
+        await this.transport.reopen(this.currentTarget ?? undefined);
+      } else {
+        this.transport.close();
+        await this.transport.connect();
+      }
+    } catch (e) {
+      failure = e instanceof Error ? e.message : String(e);
+    }
+    if (!this.isLive(token)) return;
+    this.rebinding = false;
+    if (failure !== null) {
+      this.log(`reconnect attempt ${this.reconnectAttempt} failed: ${failure}`);
+      if (this.reconnectAttempt >= this.cfg.reconnectMax) {
+        this.failInternal(
+          TezDisconnectReason.ReconnectFailed,
+          `reconnect failed after ${this.reconnectAttempt} attempts: ${failure}`,
+        );
+      } else {
+        this.scheduleReconnectAttempt();
+      }
+      return;
+    }
+    this.startHandshakeAfterRebind();
+  }
+
+  /** Close the old transport, wire callbacks onto the new one, open it. */
+  private async attachTransport(next: TezTransport, token: number): Promise<void> {
+    const prev = this.transport;
+    this.transport = next;
+    next.onDatagram((data, len) => this.onDatagram(data, len));
+    next.onClose((err) => this.handleTransportClose(err));
+    try {
+      prev.close();
+    } catch {
+      /* best effort */
+    }
+    if (!this.isLive(token)) return;
+    await next.connect();
+  }
+
+  /**
+   * driver.rs transport_ready: session state is reset, the remembered
+   * room (pendingRoomName) is kept, and the Hello → Welcome → auto-JoinRoom
+   * handshake restarts against the new transport.
+   */
+  private startHandshakeAfterRebind(): void {
+    this.resetSession();
+    this.rebinding = false;
+    this.state = TezClientState.Connecting;
+    this.connectStartedAt = this.networkTime;
+    this.lastServerPacketAt = this.connectStartedAt;
+    this.sendHello();
+  }
+
+  /** Clear per-session state; kept across redirects/reconnects: the
+   *  wanted room and the running flags (driver.rs reset_session). */
+  private resetSession(): void {
+    this._peerId = 0;
+    this._tickRate = 0;
+    this.ackTracker.reset();
+    this.pendingReliable.clear();
+    this.world.clear();
+    this.joinedRoomId = 0;
+    this.joinedRoomName = null;
+    this.joinSentAt = -1;
+    this.joinAttemptCount = 0;
+    this.lastPingSentAt = -1;
+  }
+
+  /** A rebind/reconnect async path is still authoritative only while its
+   *  token matches and the client keeps running. */
+  private isLive(token: number): boolean {
+    return this.running && token === this.rebindToken;
   }
 
   private rejectConnect(err: Error): void {
@@ -637,6 +956,30 @@ export class TezClient extends Emitter<TezClientEvents> {
 
 function nowSec(): number {
   return typeof performance !== 'undefined' ? performance.now() / 1000 : Date.now() / 1000;
+}
+
+/**
+ * Parse a wire redirect addr `host:port` (IPv6 in brackets supported).
+ * Returns null when it is not a usable host/port pair.
+ */
+export function parseTezAddr(addr: string): TezTransportTarget | null {
+  if (!addr) return null;
+  let host: string;
+  let portStr: string;
+  const v6 = /^\[(.+)\]:(\d+)$/.exec(addr);
+  if (v6) {
+    host = v6[1];
+    portStr = v6[2];
+  } else {
+    const i = addr.lastIndexOf(':');
+    if (i <= 0 || i === addr.length - 1) return null;
+    host = addr.slice(0, i);
+    portStr = addr.slice(i + 1);
+  }
+  if (!host || !/^\d+$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (port < 1 || port > 65535) return null;
+  return { host, port, addr };
 }
 
 const utf8Enc = new TextEncoder();

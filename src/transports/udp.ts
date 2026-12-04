@@ -8,7 +8,7 @@
 import { createSocket, type Socket } from 'node:dgram';
 import { lookup } from 'node:dns/promises';
 import { MAX_PACKET } from '../wire.js';
-import type { TezTransport } from '../transport.js';
+import type { TezTransport, TezTransportTarget } from '../transport.js';
 
 export interface UdpTransportOptions {
   host: string;
@@ -26,10 +26,10 @@ export class UdpTransport implements TezTransport {
   private closeCb: ((err?: Error) => void) | null = null;
   private closed = false;
   private resolvedHost: string;
-  private readonly target: UdpTransportOptions;
+  private target: UdpTransportOptions;
 
   constructor(options: UdpTransportOptions) {
-    this.target = options;
+    this.target = { ...options };
     this.resolvedHost = options.host;
   }
 
@@ -39,18 +39,24 @@ export class UdpTransport implements TezTransport {
     if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(this.target.host) && !this.target.host.includes(':')) {
       const res = await lookup(this.target.host, { family: 0 });
       this.resolvedHost = res.address;
+    } else {
+      this.resolvedHost = this.target.host;
     }
     const socket = createSocket(this.resolvedHost.includes(':') ? 'udp6' : 'udp4');
     this.socket = socket;
 
+    // All handlers guard on socket identity: after a reopen() (redirect
+    // rebind) the stale socket's late close/error events must not tear
+    // down the fresh one.
     socket.on('message', (msg) => {
+      if (this.socket !== socket) return;
       this.datagramCb?.(new Uint8Array(msg.buffer, msg.byteOffset, msg.length), msg.length);
     });
     socket.on('error', (err) => {
-      this.fail(err);
+      if (this.socket === socket) this.fail(err);
     });
     socket.on('close', () => {
-      if (!this.closed) this.fail();
+      if (this.socket === socket && !this.closed) this.fail();
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -61,6 +67,27 @@ export class UdpTransport implements TezTransport {
         resolve();
       });
     });
+  }
+
+  /**
+   * Rebind the socket to (by default) the same target: one fresh UDP
+   * session, new ephemeral port. Used by `TezClient` for redirect hops
+   * and reconnects; implements the optional `TezReopenableTransport`
+   * capability.
+   */
+  async reopen(target?: TezTransportTarget): Promise<void> {
+    if (target) this.target = { ...this.target, host: target.host, port: target.port };
+    const stale = this.socket;
+    this.socket = null;
+    this.closed = false;
+    if (stale) {
+      try {
+        stale.close();
+      } catch {
+        /* already gone */
+      }
+    }
+    await this.connect();
   }
 
   send(data: Uint8Array): void {

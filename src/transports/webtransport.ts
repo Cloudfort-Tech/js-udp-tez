@@ -44,12 +44,14 @@ export class WebTransportDatagramTransport implements TezTransport {
     }
     const datagrams = session.datagrams;
     this.readerLoop = this.readLoop(datagrams);
+    // Guard on session identity: after reopen() the stale session's close
+    // event must not tear down the fresh one.
     session.closed
       .then(() => {
-        if (!this.closed) this.fail();
+        if (this.session === session && !this.closed) this.fail();
       })
       .catch(() => {
-        if (!this.closed) this.fail(new Error('WebTransport closed with error'));
+        if (this.session === session && !this.closed) this.fail(new Error('WebTransport closed with error'));
       });
   }
 
@@ -93,6 +95,25 @@ export class WebTransportDatagramTransport implements TezTransport {
     this.closed = true;
     this.session?.close?.();
     this.session = null;
+  }
+
+  /**
+   * Tear down the session and open a fresh one against the same URL
+   * (optional `TezReopenableTransport` capability; `target` is ignored —
+   * the endpoint is fixed by the URL).
+   */
+  async reopen(): Promise<void> {
+    const session = this.session;
+    this.session = null;
+    this.closed = false;
+    if (session) {
+      try {
+        await session.close?.();
+      } catch {
+        /* already closed */
+      }
+    }
+    await this.connect();
   }
 
   private fail(err?: Error): void {
