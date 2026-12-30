@@ -1,9 +1,9 @@
 /**
- * @tez/sdk — realtime client SDK for the Tez UDP engine.
+ * @cloudfort/tez-sdk — realtime client SDK for the Tez UDP engine.
  *
  * Browser-safe entry point: everything here runs in browsers and in Node.
  * Node-only extras (raw UDP transport, WS↔UDP bridge server) live in
- * `@tez/sdk/node`.
+ * `@cloudfort/tez-sdk/node`.
  *
  * The SDK is transport-agnostic and game-agnostic: the engine's
  * authoritative state model is planar pos/vel/facing snapshots, exposed

@@ -1,5 +1,5 @@
 /**
- * @tez/sdk/node — Node.js entry point.
+ * @cloudfort/tez-sdk/node — Node.js entry point.
  *
  * Re-exports the full browser-safe surface plus Node-only extras:
  * - `UdpTransport`: raw dgram transport, the fastest path to the engine.
@@ -31,9 +31,9 @@ import { WebSocketTunnelTransport } from './transports/websocket.js';
  * e.g. `wss://tez.cloudfort.ir/tez`).
  *
  * ```ts
- * import { createTezClient } from '@tez/sdk/node';
+ * import { createTezClient } from '@cloudfort/tez-sdk/node';
  *
- * const udp = createTezClient({ host: '194.62.43.188', port: 9000 }, { room: 'arena' });
+ * const udp = createTezClient({ host: 'tez.cloudfort.ir', port: 9000 }, { room: 'arena' });
  * const tcp = createTezClient(
  *   { host: 'tez.cloudfort.ir', port: 9000 },
  *   { room: 'arena', protocol: 'ws', bridgeUrl: 'wss://tez.cloudfort.ir/tez' },

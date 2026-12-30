@@ -7,6 +7,9 @@
  *   TEZ_BRIDGE_PORT=8130 TEZ_BRIDGE_HOST=127.0.0.1 \
  *   node node_modules/@cloudfort/tez-sdk/scripts/bridge-server.mjs
  *
+ * Redirect hops are followed only to nodes the engine itself announces. To
+ * allow further nodes, list them: TEZ_BRIDGE_ALLOWED_TARGETS=host:port,host:port
+ *
  * nginx then proxies `location /tez` of tez.cloudfort.ir to this port with
  * WebSocket upgrade headers.
  */
@@ -18,12 +21,18 @@ const port = Number(process.env.TEZ_ENGINE_PORT || 9000);
 const bridgePort = Number(process.env.TEZ_BRIDGE_PORT || 8130);
 const bridgeHost = process.env.TEZ_BRIDGE_HOST || '127.0.0.1';
 
+const allowedTargets = (process.env.TEZ_BRIDGE_ALLOWED_TARGETS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const bridge = new TezBridge({
   host,
   port,
   standalonePort: bridgePort,
   standaloneHost: bridgeHost,
   path: '/tez',
+  allowedTargets,
 });
 
 await bridge.started();

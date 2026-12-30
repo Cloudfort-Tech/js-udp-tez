@@ -2,7 +2,7 @@
  * Raw UDP transport for Node.js (`dgram`). The fastest path to a Tez
  * engine: one syscall per datagram, no framing overhead.
  *
- * Node-only — import from `@tez/sdk/node`.
+ * Node-only — import from `@cloudfort/tez-sdk/node`.
  */
 
 import { createSocket, type Socket } from 'node:dgram';
@@ -42,6 +42,7 @@ export class UdpTransport implements TezTransport {
     } else {
       this.resolvedHost = this.target.host;
     }
+    if (this.closed) throw new Error('UdpTransport was closed while connecting');
     const socket = createSocket(this.resolvedHost.includes(':') ? 'udp6' : 'udp4');
     this.socket = socket;
 
@@ -53,7 +54,7 @@ export class UdpTransport implements TezTransport {
       this.datagramCb?.(new Uint8Array(msg.buffer, msg.byteOffset, msg.length), msg.length);
     });
     socket.on('error', (err) => {
-      if (this.socket === socket) this.fail(err);
+      if (this.socket === socket && !isTransient(err)) this.fail(err);
     });
     socket.on('close', () => {
       if (this.socket === socket && !this.closed) this.fail();
@@ -63,10 +64,24 @@ export class UdpTransport implements TezTransport {
       const onError = (err: Error) => reject(err);
       socket.once('error', onError);
       socket.bind(this.target.localPort ?? 0, this.target.localAddress, () => {
-        socket.removeListener('error', onError);
-        resolve();
+        // A connected socket makes the kernel drop datagrams from any other
+        // source, so a third party cannot inject packets into the session.
+        socket.connect(this.target.port, this.resolvedHost, (err?: Error) => {
+          socket.removeListener('error', onError);
+          if (err) reject(err);
+          else resolve();
+        });
       });
+    }).catch((err) => {
+      if (this.socket === socket) this.socket = null;
+      closeQuietly(socket);
+      throw err;
     });
+    if (this.closed || this.socket !== socket) {
+      // close()/reopen() ran while we were binding: do not leak the socket.
+      closeQuietly(socket);
+      throw new Error('UdpTransport was closed while connecting');
+    }
   }
 
   /**
@@ -94,8 +109,8 @@ export class UdpTransport implements TezTransport {
     const socket = this.socket;
     if (!socket || this.closed) return;
     // Copy: callers reuse their encode buffer and dgram sends are async.
-    socket.send(Buffer.from(data), this.target.port, this.resolvedHost, (err) => {
-      if (err) this.fail(err);
+    socket.send(Buffer.from(data), (err) => {
+      if (err && this.socket === socket && !isTransient(err)) this.fail(err);
     });
   }
 
@@ -120,5 +135,22 @@ export class UdpTransport implements TezTransport {
     this.socket?.close();
     this.socket = null;
     this.closeCb?.(err);
+  }
+}
+
+/**
+ * ICMP port-unreachable reports surface on connected sockets while the
+ * engine restarts. They are not fatal: the client's silence watchdog decides.
+ */
+function isTransient(err: Error): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return code === 'ECONNREFUSED' || code === 'ECONNRESET';
+}
+
+function closeQuietly(socket: Socket): void {
+  try {
+    socket.close();
+  } catch {
+    /* already closed */
   }
 }

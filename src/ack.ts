@@ -7,13 +7,26 @@
 
 import { ACK_WINDOW } from './wire.js';
 
+/** How many recent reliable sequence numbers are remembered for dedupe. */
+const SEEN_SLOTS = 1024;
+
 export class AckTracker {
   private highest = 0;
   private mask = 0;
+  /** Slot `seq % SEEN_SLOTS` holds the last sequence number seen there (0 = none). */
+  private readonly seen = new Uint32Array(SEEN_SLOTS);
 
-  /** Record reception of a reliable packet with the given sequence number. */
-  observe(seq: number): void {
+  /**
+   * Record reception of a reliable packet with the given sequence number.
+   * Returns false when the packet was already received: the server resends
+   * until it sees our ack, so a lost ack means a duplicate that must be
+   * acked again but not delivered again.
+   */
+  observe(seq: number): boolean {
     seq >>>= 0;
+    const slot = seq % SEEN_SLOTS;
+    const fresh = this.seen[slot] !== seq;
+    this.seen[slot] = seq;
     if (this.mask === 0) {
       this.highest = seq;
       this.mask = 1;
@@ -27,6 +40,7 @@ export class AckTracker {
         this.mask = (this.mask | (1 << d)) >>> 0;
       }
     }
+    return fresh;
   }
 
   /** The ack to send, if any reliable packet has been observed. */
@@ -37,5 +51,6 @@ export class AckTracker {
   reset(): void {
     this.highest = 0;
     this.mask = 0;
+    this.seen.fill(0);
   }
 }

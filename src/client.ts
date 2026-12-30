@@ -87,7 +87,7 @@ export interface TezClientConfig {
    * Realtime protocol to the engine. `'udp'` (default) speaks raw datagrams
    * directly to `host:port`; `'ws'` tunnels the same binary frames over a
    * WebSocket `TezBridge` (TCP — survives restrictive networks and works in
-   * browsers). Only meaningful for the `@tez/sdk/node` factory helpers.
+   * browsers). Only meaningful for the `@cloudfort/tez-sdk/node` factory helpers.
    */
   protocol?: 'udp' | 'ws';
   /**
@@ -276,6 +276,10 @@ export class TezClient extends Emitter<TezClientEvents> {
   get roomName(): string | null {
     return this.joinedRoomName;
   }
+  /** Handshaken and not (yet) disconnected. */
+  private get online(): boolean {
+    return this.state === TezClientState.Connected || this.state === TezClientState.JoinedRoom;
+  }
   /** Round-trip time to the server in milliseconds (last Ping/Pong). */
   get rttMs(): number {
     return this._rttMs;
@@ -310,6 +314,7 @@ export class TezClient extends Emitter<TezClientEvents> {
       this.running = false;
       throw e instanceof Error ? e : new Error(String(e));
     }
+    if (!this.running) throw new Error('client disconnected'); // disconnect() during the dial
 
     this.sendHello();
     this.timer = setInterval(() => this.runTimers(), TIMER_INTERVAL_MS);
@@ -322,8 +327,8 @@ export class TezClient extends Emitter<TezClientEvents> {
 
   /** Join (or create) a room by name. Resolves with the engine room id. */
   async joinRoom(name: string): Promise<RoomId> {
-    if (this.state < TezClientState.Connected) {
-      throw new Error('joinRoom() before connect() completed');
+    if (!this.online) {
+      throw new Error(`joinRoom() requires a live connection (state: ${TezClientState[this.state]})`);
     }
     if (this.joinResolve) {
       this.failJoin(new Error('superseded by a newer joinRoom() call'));
@@ -339,7 +344,7 @@ export class TezClient extends Emitter<TezClientEvents> {
 
   /** Leave the current room. */
   leaveRoom(): void {
-    if (this.state < TezClientState.Connected || this.joinedRoomId === 0) return;
+    if (!this.online || this.joinedRoomId === 0) return;
     this.sendRaw({ type: 'leaveRoom' }, this.nextReliableSeq());
 
     const room = this.joinedRoomId;
@@ -347,6 +352,8 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.joinedRoomId = 0;
     this.joinedRoomName = null;
     this.pendingRoomName = null;
+    this.joinSentAt = -1;
+    this.failJoin(new Error('superseded by leaveRoom()'));
     this.world.clear();
     this.state = TezClientState.Connected;
     this.emit('leftRoom', { room, name });
@@ -360,7 +367,7 @@ export class TezClient extends Emitter<TezClientEvents> {
   sendInput(vel: Vec2, facing: number): void;
   sendInput(vx: number, vy: number, facing: number): void;
   sendInput(a: Vec2 | number, b: number, c?: number): void {
-    if (this.state < TezClientState.Connected) return;
+    if (!this.online) return;
     const vel = typeof a === 'number' ? { x: a, y: b } : a;
     const facing = typeof a === 'number' ? (c as number) : b;
     this.sendRaw({ type: 'input', vel, facing }, 0);
@@ -368,13 +375,13 @@ export class TezClient extends Emitter<TezClientEvents> {
 
   /** Reliable gameplay action (fire, cast, interact...). Relayed to the room except the sender. */
   sendAction(kind: number, target: PeerId): void {
-    if (this.state < TezClientState.JoinedRoom) return;
+    if (this.state !== TezClientState.JoinedRoom) return;
     this.sendRaw({ type: 'action', actionKind: kind, target }, this.nextReliableSeq());
   }
 
   /** Reliable chat. The relay excludes the sender — echo locally if needed. */
   sendChat(text: string): void {
-    if (this.state < TezClientState.JoinedRoom) return;
+    if (this.state !== TezClientState.JoinedRoom) return;
     if (text.charCodeAt(0) === 0) return; // NUL prefix is reserved for envelopes
     this.sendRaw({ type: 'chat', text }, this.nextReliableSeq());
   }
@@ -387,7 +394,7 @@ export class TezClient extends Emitter<TezClientEvents> {
    * sender; receivers get a `data` event stamped with the sender's peer.
    */
   sendData(kind: number, payload: unknown): void {
-    if (this.state < TezClientState.JoinedRoom) return;
+    if (this.state !== TezClientState.JoinedRoom) return;
     this.sendRaw(
       { type: 'custom', customKind: kind, data: utf8(JSON.stringify(payload)) },
       this.nextReliableSeq(),
@@ -396,7 +403,7 @@ export class TezClient extends Emitter<TezClientEvents> {
 
   /** Reliable binary payload for the room (native Custom message). */
   sendBinaryData(kind: number, bytes: Uint8Array): void {
-    if (this.state < TezClientState.JoinedRoom) return;
+    if (this.state !== TezClientState.JoinedRoom) return;
     this.sendRaw({ type: 'custom', customKind: kind, data: bytes }, this.nextReliableSeq());
   }
 
@@ -434,10 +441,14 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.lastServerPacketAt = now;
     const { seq, msg } = decoded;
 
+    // Every Welcome starts a fresh reliable sequence space (driver.rs).
+    if (msg.type === 'welcome') this.ackTracker.reset();
+
     if (seq !== 0) {
-      this.ackTracker.observe(seq);
+      const fresh = this.ackTracker.observe(seq);
       const ack = this.ackTracker.ack();
       if (ack) this.sendRaw({ type: 'ack', seq: ack.seq, bitmask: ack.bitmask }, 0);
+      if (!fresh) return; // retransmission of a packet already delivered
     }
 
     switch (msg.type) {
@@ -509,8 +520,6 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.reconnectAttempt = 0;
     this.rebindToken++; // cancel any stale async rebind/reconnect path
     this.rebinding = false;
-    // Fresh Welcome = fresh reliable sequence space (driver.rs).
-    this.ackTracker.reset();
     this.log(this.redirectHops > 0
       ? `re-handshaked as peer ${peerId} after ${this.redirectHops} redirect hop(s)`
       : `connected as peer ${peerId} (tick rate ${tickRate}/s)`);
@@ -528,6 +537,8 @@ export class TezClient extends Emitter<TezClientEvents> {
   }
 
   private handleRoomJoined(room: RoomId): void {
+    // A retried JoinRoom can be confirmed twice; the echo must not wipe the world.
+    if (this.joinSentAt < 0 && room === this.joinedRoomId) return;
     const name = this.pendingRoomName ?? this.joinedRoomName ?? '';
     this.joinedRoomId = room;
     this.joinedRoomName = name;
@@ -578,15 +589,17 @@ export class TezClient extends Emitter<TezClientEvents> {
       case 'custom': {
         this.emit('custom', { peer: ev.peer, room: ev.room, kind: ev.customKind, data: ev.data });
         // JSON payloads surface as typed `data`; anything else as bytes.
+        // Only the parse is guarded: a throwing listener must not make the
+        // same message surface a second time as `binaryData`.
+        let payload: unknown;
+        let isJson = true;
         try {
-          this.emit('data', {
-            peer: ev.peer,
-            kind: ev.customKind,
-            payload: JSON.parse(fromUtf8(ev.data)),
-          });
+          payload = JSON.parse(fromUtf8(ev.data));
         } catch {
-          this.emit('binaryData', { peer: ev.peer, kind: ev.customKind, bytes: ev.data });
+          isJson = false;
         }
+        if (isJson) this.emit('data', { peer: ev.peer, kind: ev.customKind, payload });
+        else this.emit('binaryData', { peer: ev.peer, kind: ev.customKind, bytes: ev.data });
         break;
       }
     }
@@ -601,6 +614,10 @@ export class TezClient extends Emitter<TezClientEvents> {
     if (this.state === TezClientState.Connecting) {
       if (now - this.helloSentAt >= this.cfg.helloRetryMs / 1000) {
         if (now - this.connectStartedAt > this.cfg.handshakeTimeoutMs / 1000) {
+          if (this.reconnectAttempt > 0) {
+            this.retryReconnect('no Welcome from the server');
+            return;
+          }
           this.failInternal(
             TezDisconnectReason.HandshakeTimeout,
             `no Welcome within ${Math.round(this.cfg.handshakeTimeoutMs / 1000)}s`,
@@ -631,7 +648,7 @@ export class TezClient extends Emitter<TezClientEvents> {
       return;
     }
 
-    if (this.state < TezClientState.Connected) return;
+    if (!this.online) return;
 
     if (now - this.lastServerPacketAt > this.cfg.serverSilenceTimeoutMs / 1000) {
       if (this.cfg.reconnectMax > 0 && this.reconnectAttempt < this.cfg.reconnectMax) {
@@ -651,17 +668,18 @@ export class TezClient extends Emitter<TezClientEvents> {
     if (now - this.lastPingSentAt >= this.cfg.pingIntervalMs / 1000) this.sendPing(now);
 
     // Join watchdog: the server answers JoinRoom with RoomJoined and
-    // silently rejects full rooms.
+    // silently rejects full rooms. joinSentAt is only set while a join is
+    // unanswered, so this also covers switching from one room to another.
     if (
       this.pendingRoomName !== null &&
-      this.joinedRoomId === 0 &&
       this.joinSentAt > 0 &&
       now - this.joinSentAt >= this.cfg.joinTimeoutMs / 1000
     ) {
       this.joinAttemptCount++;
       if (this.joinAttemptCount >= this.cfg.joinAttempts) {
         const name = this.pendingRoomName;
-        this.pendingRoomName = null;
+        // A failed switch leaves us in the previous room (if any).
+        this.pendingRoomName = this.joinedRoomName;
         this.joinSentAt = -1;
         this.failJoin(new Error(`join timed out after ${this.cfg.joinAttempts} attempts`));
         this.emit('joinFailed', { name });
@@ -713,6 +731,10 @@ export class TezClient extends Emitter<TezClientEvents> {
     if (!this.running || this.rebinding) return;
     if (this.state === TezClientState.Redirecting || this.state === TezClientState.Reconnecting) {
       return; // the rebind/reconnect path owns the transport lifecycle now
+    }
+    if (this.state === TezClientState.Connecting && this.reconnectAttempt > 0) {
+      this.retryReconnect(err?.message ?? 'transport closed');
+      return;
     }
     const wasConnected =
       this.state === TezClientState.Connected || this.state === TezClientState.JoinedRoom;
@@ -787,6 +809,20 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.scheduleReconnectAttempt();
   }
 
+  /** An attempt failed: back off for the next one, or give up on budget. */
+  private retryReconnect(failure: string): void {
+    this.log(`reconnect attempt ${this.reconnectAttempt} failed: ${failure}`);
+    if (this.reconnectAttempt >= this.cfg.reconnectMax) {
+      this.failInternal(
+        TezDisconnectReason.ReconnectFailed,
+        `reconnect failed after ${this.reconnectAttempt} attempts: ${failure}`,
+      );
+      return;
+    }
+    this.state = TezClientState.Reconnecting;
+    this.scheduleReconnectAttempt();
+  }
+
   /** Bump the attempt, emit `reconnecting`, arm the exponential backoff. */
   private scheduleReconnectAttempt(): void {
     this.reconnectAttempt++;
@@ -820,15 +856,7 @@ export class TezClient extends Emitter<TezClientEvents> {
     if (!this.isLive(token)) return;
     this.rebinding = false;
     if (failure !== null) {
-      this.log(`reconnect attempt ${this.reconnectAttempt} failed: ${failure}`);
-      if (this.reconnectAttempt >= this.cfg.reconnectMax) {
-        this.failInternal(
-          TezDisconnectReason.ReconnectFailed,
-          `reconnect failed after ${this.reconnectAttempt} attempts: ${failure}`,
-        );
-      } else {
-        this.scheduleReconnectAttempt();
-      }
+      this.retryReconnect(failure);
       return;
     }
     this.startHandshakeAfterRebind();
