@@ -146,6 +146,8 @@ interface PendingReliable {
   data: Uint8Array;
   sentAt: number;
   retries: number;
+  /** joinRoom/leaveRoom: only the newest one may still be resent. */
+  roomRequest: boolean;
 }
 
 const DEFAULTS = {
@@ -961,8 +963,19 @@ export class TezClient extends Emitter<TezClientEvents> {
       return;
     }
     if (seq !== 0) {
+      if (msg.type === 'joinRoom' || msg.type === 'leaveRoom') {
+        // A lost older room request resent after this one would undo it.
+        for (const [old, pending] of this.pendingReliable) {
+          if (pending.roomRequest) this.pendingReliable.delete(old);
+        }
+      }
       // Keep a copy for retransmission until the engine acks it.
-      this.pendingReliable.set(seq, { data: this.sendBuf.slice(0, len), sentAt: this.networkTime, retries: 0 });
+      this.pendingReliable.set(seq, {
+        data: this.sendBuf.slice(0, len),
+        sentAt: this.networkTime,
+        retries: 0,
+        roomRequest: msg.type === 'joinRoom' || msg.type === 'leaveRoom',
+      });
     }
     this.transmit(this.sendBuf.subarray(0, len));
   }

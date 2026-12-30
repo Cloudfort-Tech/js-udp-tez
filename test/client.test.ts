@@ -185,6 +185,18 @@ describe('TezClient sends', () => {
     expect(transport.sent.length).toBe(after); // nothing was retransmitted
     client.disconnect();
   });
+
+  it('never resends an older room request after a newer one', async () => {
+    const { client, transport } = await connectedClient({ retransmitIntervalMs: 40 });
+    client.joinRoom('first').catch(() => {});
+    client.joinRoom('second').catch(() => {});
+    const before = transport.sent.length;
+    await new Promise((r) => setTimeout(r, 150));
+    const names = transport.sent.slice(before).flatMap((s) => (s.msg.type === 'joinRoom' ? [s.msg.name] : []));
+    expect(names.length).toBeGreaterThan(0);
+    expect(names).not.toContain('first');
+    client.disconnect();
+  });
 });
 
 describe('TezClient receive path', () => {
