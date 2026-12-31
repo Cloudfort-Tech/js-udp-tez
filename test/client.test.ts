@@ -185,6 +185,18 @@ describe('TezClient sends', () => {
     expect(transport.sent.length).toBe(after); // nothing was retransmitted
     client.disconnect();
   });
+
+  it('never resends an older room request after a newer one', async () => {
+    const { client, transport } = await connectedClient({ retransmitIntervalMs: 40 });
+    client.joinRoom('first').catch(() => {});
+    client.joinRoom('second').catch(() => {});
+    const before = transport.sent.length;
+    await new Promise((r) => setTimeout(r, 150));
+    const names = transport.sent.slice(before).flatMap((s) => (s.msg.type === 'joinRoom' ? [s.msg.name] : []));
+    expect(names.length).toBeGreaterThan(0);
+    expect(names).not.toContain('first');
+    client.disconnect();
+  });
 });
 
 describe('TezClient receive path', () => {
@@ -287,6 +299,118 @@ describe('TezClient receive path', () => {
     expect(self?.hasFullSnapshot).toBe(true);
     expect(client.predictor.initialized).toBe(true);
     expect(client.predictor.predictedPosition.x).toBeCloseTo(3, 5);
+    client.disconnect();
+  });
+
+  it('acks a retransmitted reliable packet again but delivers it once', async () => {
+    const { client, transport } = await connectedClient();
+    let chats = 0;
+    client.on('chat', () => chats++);
+    const chat: TezMessage = { type: 'event', event: { kind: 'chat', peer: 9, room: 1, text: 'hi' } };
+    transport.inject(chat, 2);
+    const acksBefore = transport.sent.filter((s) => s.msg.type === 'ack').length;
+    transport.inject(chat, 2);
+    expect(chats).toBe(1);
+    expect(transport.sent.filter((s) => s.msg.type === 'ack').length).toBe(acksBefore + 1);
+    transport.inject(chat, 3);
+    expect(chats).toBe(2);
+    client.disconnect();
+  });
+
+  it('restarts the dedupe window with a new session, not with a repeated Welcome', async () => {
+    const { client, transport } = await connectedClient();
+    let chats = 0;
+    client.on('chat', () => chats++);
+    const chat: TezMessage = { type: 'event', event: { kind: 'chat', peer: 9, room: 1, text: 'hi' } };
+    transport.inject(chat, 2);
+    transport.inject({ type: 'welcome', peerId: 7, tickRate: 30 }, 0);
+    transport.inject(chat, 2);
+    expect(chats).toBe(1);
+    transport.inject({ type: 'welcome', peerId: 8, tickRate: 30 }, 0);
+    transport.inject(chat, 2);
+    expect(chats).toBe(2);
+    client.disconnect();
+  });
+
+  it('takes over the session of a late Hello and rejoins its room', async () => {
+    const { client, transport } = await connectedClient({ room: 'a' });
+    const ids: number[] = [];
+    client.on('connected', (e) => ids.push(e.peerId));
+    const joins = () => transport.sent.filter((s) => s.msg.type === 'joinRoom').length;
+
+    // The JoinRoom sent after the first Welcome is still on its way.
+    transport.inject({ type: 'welcome', peerId: 8, tickRate: 30 }, 1);
+    expect(client.peerId).toBe(8);
+    expect(joins()).toBe(1);
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    expect(client.currentState).toBe(TezClientState.JoinedRoom);
+
+    // It was already answered: the new session is in no room.
+    transport.inject({ type: 'welcome', peerId: 9, tickRate: 30 }, 1);
+    expect(client.currentState).toBe(TezClientState.Connected);
+    expect(joins()).toBe(2);
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    expect(client.roomName).toBe('a');
+    expect(ids).toEqual([8, 9]);
+    client.disconnect();
+  });
+
+  it('waits two round trips before resending on a slow link', async () => {
+    const transport = new FakeTransport();
+    const client = new TezClient({}, transport);
+    const pending = client.connect();
+    await new Promise((r) => setTimeout(r, 300)); // the Welcome takes 300 ms
+    transport.inject({ type: 'welcome', peerId: 7, tickRate: 30 }, 1);
+    await pending;
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    void client.joinRoom('a').catch(() => {});
+    const joins = () => transport.sent.filter((s) => s.msg.type === 'joinRoom').length;
+    await new Promise((r) => setTimeout(r, 450));
+    expect(joins()).toBe(1);
+    await new Promise((r) => setTimeout(r, 350));
+    expect(joins()).toBe(2);
+    client.disconnect();
+  });
+
+  it('joinRoom from inside another room rejects when the server never confirms', async () => {
+    const { client, transport } = await connectedClient({ room: 'a', joinTimeoutMs: 60, joinAttempts: 2 });
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    const failed: string[] = [];
+    client.on('joinFailed', (e) => failed.push(e.name));
+    await expect(client.joinRoom('full')).rejects.toThrow(/timed out/);
+    expect(failed).toEqual(['full']);
+    expect(client.roomName).toBe('a');
+    client.disconnect();
+  });
+
+  it('joinRoom rejects after disconnect', async () => {
+    const { client } = await connectedClient();
+    client.disconnect();
+    await expect(client.joinRoom('x')).rejects.toThrow(/live connection/);
+  });
+
+  it('sends nothing after disconnect', async () => {
+    const { client, transport } = await connectedClient();
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    client.disconnect();
+    const n = transport.sent.length;
+    client.sendChat('x');
+    client.sendInput(1, 0, 0);
+    expect(transport.sent.length).toBe(n);
+  });
+
+  it('a throwing data listener does not resurface the message as binaryData', async () => {
+    const { client, transport } = await connectedClient();
+    let binary = 0;
+    client.on('data', () => {
+      throw new Error('listener bug');
+    });
+    client.on('binaryData', () => binary++);
+    const data = new TextEncoder().encode('{"a":1}');
+    expect(() =>
+      transport.inject({ type: 'event', event: { kind: 'custom', peer: 9, room: 1, customKind: 1, data } }, 2),
+    ).toThrow('listener bug');
+    expect(binary).toBe(0);
     client.disconnect();
   });
 });

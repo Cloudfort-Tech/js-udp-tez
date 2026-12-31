@@ -6,8 +6,8 @@ export type ChannelFrame =
   | { v: 1; type: 'subscribed'; channel: string; members?: PresenceMember[]; revision?: number }
   | { v: 1; type: 'unsubscribed'; channel: string }
   | { v: 1; type: 'event'; channel: string; event: string; data: JsonValue; event_id: string }
-  | { v: 1; type: 'member_added'; channel: string; user_id: string; user_info: JsonValue; revision: number }
-  | { v: 1; type: 'member_removed'; channel: string; user_id: string; revision: number }
+  | { v: 1; type: 'member_added'; channel: string; user_id: string; user_info: JsonValue; revision?: number }
+  | { v: 1; type: 'member_removed'; channel: string; user_id: string; revision?: number }
   | { v: 1; type: 'error'; code: string; message: string; channel?: string }
   | { v: 1; type: 'ping' }
   | { v: 1; type: 'pong' };
@@ -108,7 +108,10 @@ export function parseFrame(data: unknown): ChannelFrame {
   }
 }
 
-/** Normalize Pusher-compatible frames to Tez native format. */
+/**
+ * Normalize Pusher-compatible frames to Tez native format. Pusher presence
+ * frames carry no revision, so `revision` stays undefined there.
+ */
 function normalizePusherFrame(frame: Record<string, unknown>): ChannelFrame {
   const event = frame.event as string;
   const channel = (frame.channel as string) || '';
@@ -124,6 +127,7 @@ function normalizePusherFrame(frame: Record<string, unknown>): ChannelFrame {
       if (typeof parsedData === 'object' && parsedData !== null && typeof (parsedData as any).socket_id === 'string') {
         socketId = (parsedData as any).socket_id;
       }
+      if (!text(socketId, 200)) throw new TezChannelError('invalid_frame', 'Pusher welcome without a socket_id.');
       return { v: 1, type: 'welcome', socket_id: socketId };
     }
     case 'pusher:error': {
@@ -142,7 +146,6 @@ function normalizePusherFrame(frame: Record<string, unknown>): ChannelFrame {
     case 'pusher_internal:subscription_succeeded': {
       if (channel) validateChannel(channel);
       let members: PresenceMember[] | undefined;
-      let rev: number | undefined;
       if (channel.startsWith('presence-') && typeof parsedData === 'object' && parsedData !== null) {
         const pres = (parsedData as any).presence;
         if (pres && typeof pres === 'object') {
@@ -153,30 +156,27 @@ function normalizePusherFrame(frame: Record<string, unknown>): ChannelFrame {
               members.push({ user_id: userId, user_info: userInfo as JsonValue });
             }
           }
-          rev = typeof pres.count === 'number' ? pres.count : 0;
         }
       }
-      return { v: 1, type: 'subscribed', channel, members, revision: rev };
+      return { v: 1, type: 'subscribed', channel, members };
     }
     case 'pusher_internal:member_added': {
       if (channel) validateChannel(channel);
       let userId = '';
       let userInfo: JsonValue = null;
-      let rev = 0;
       if (typeof parsedData === 'object' && parsedData !== null) {
         userId = (parsedData as any).user_id || '';
         userInfo = ((parsedData as any).user_info ?? null) as JsonValue;
       }
-      return { v: 1, type: 'member_added', channel, user_id: userId, user_info: userInfo, revision: rev };
+      return { v: 1, type: 'member_added', channel, user_id: userId, user_info: userInfo };
     }
     case 'pusher_internal:member_removed': {
       if (channel) validateChannel(channel);
       let userId = '';
-      let rev = 0;
       if (typeof parsedData === 'object' && parsedData !== null) {
         userId = (parsedData as any).user_id || '';
       }
-      return { v: 1, type: 'member_removed', channel, user_id: userId, revision: rev };
+      return { v: 1, type: 'member_removed', channel, user_id: userId };
     }
     default: {
       // Custom event

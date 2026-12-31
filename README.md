@@ -28,10 +28,11 @@ npm install @cloudfort/tez-sdk
 ```typescript
 import { TezClient, WebSocketTunnelTransport } from '@cloudfort/tez-sdk';
 
-// Browsers reach the UDP engine through a TezBridge tunnel (see @tez/sdk/node).
+// Browsers reach the UDP engine through a TezBridge tunnel (see @cloudfort/tez-sdk/node).
 const transport = new WebSocketTunnelTransport({ url: 'wss://game.example/tez' });
 const client = new TezClient({ room: 'my-room' }, transport);
 
+// Can fire again with a new peerId (reconnect, redirect, slow handshake).
 client.on('connected', ({ peerId, tickRate }) => {
   console.log('Connected to Tez server!', peerId, tickRate);
 });
@@ -47,7 +48,7 @@ client.sendInput({ x: 10, y: 20 }, 0); // velocity + facing
 ### Node.js
 
 ```typescript
-import { createTezClient } from '@tez/sdk/node';
+import { createTezClient } from '@cloudfort/tez-sdk/node';
 
 const client = createTezClient({ host: '127.0.0.1', port: 9210 }, { room: 'my-room' });
 const { peerId } = await client.connect();
@@ -137,7 +138,7 @@ new TezClient(options: TezClientConfig, transport: TezTransport)
 ```
 
 The client is transport-agnostic: pass a `WebSocketTunnelTransport` (browser),
-`UdpTransport` (Node, via `createTezClient` from `@tez/sdk/node`), a
+`UdpTransport` (Node, via `createTezClient` from `@cloudfort/tez-sdk/node`), a
 `WebTransportDatagramTransport`, or your own `TezTransport`.
 
 **Options:**
@@ -151,22 +152,22 @@ The client is transport-agnostic: pass a `WebSocketTunnelTransport` (browser),
 | `pingIntervalMs` | Heartbeat interval (default 2 000; the server evicts peers silent for 10 s) |
 | `serverSilenceTimeoutMs` | No packet from the server within this window → connection loss (default 8 000) |
 | `joinTimeoutMs` / `joinAttempts` | JoinRoom retry watchdog (default 5 000 ms / 3 attempts) |
-| `retransmitIntervalMs` / `maxRetransmits` | Reliable retransmission (default 200 ms / 8) |
+| `retransmitIntervalMs` / `maxRetransmits` | Shortest resend delay and resend budget for reliable messages (default 200 ms / 8). On slow links the delay is two round trips |
 | `maxRedirects` | Consecutive `RoomRedirect` hops tolerated before `disconnected { reason: RedirectLoop }` (default 4). The counter resets on every successful room join |
 | `reconnectMax` | Reconnect attempts per connection-loss episode before `disconnected { reason: ReconnectFailed }` (default 3; `0` disables reconnecting) |
 | `reconnectDelayMs` | Base reconnect backoff; attempt N waits `base × 2^(N−1)` ms (default 500, no jitter) |
 | `createTransport` | Optional factory `(target: { host, port, addr }) => TezTransport` used to rebind on redirects and reconnects. Usually unnecessary: `UdpTransport` retargets in place, and tunnel clients go through the bridge repoint below. Provide it to map redirect addrs to custom bridge URLs |
-| `protocol` | `'udp'` (default) or `'ws'` — only read by `createTezClient` from `@tez/sdk/node`: `'ws'` tunnels the same binary frames over TCP through a `TezBridge` (survives restrictive networks, works in browsers) |
+| `protocol` | `'udp'` (default) or `'ws'` — only read by `createTezClient` from `@cloudfort/tez-sdk/node`: `'ws'` tunnels the same binary frames over TCP through a `TezBridge` (survives restrictive networks, works in browsers) |
 | `bridgeUrl` | Bridge endpoint for `protocol: 'ws'` (e.g. `wss://tez.cloudfort.ir/tez`). Defaults to `ws://<host>:<port>/tez` |
 | `debug` | Log connect/disconnect transitions |
 
 #### Switching UDP ↔ TCP (WebSocket tunnel)
 
 ```typescript
-import { createTezClient } from '@tez/sdk/node';
+import { createTezClient } from '@cloudfort/tez-sdk/node';
 
 // Raw UDP straight to the engine (default):
-const udp = createTezClient({ host: '194.62.43.188', port: 9000 }, { room: 'arena' });
+const udp = createTezClient({ host: 'tez.cloudfort.ir', port: 9000 }, { room: 'arena' });
 
 // Same code, same binary protocol — just over TCP via the TezBridge tunnel:
 const tcp = createTezClient(
@@ -214,7 +215,10 @@ to callers:
    transport to `addr` — a fresh socket for Node's `UdpTransport`, or a
    `{"type":"tez:repoint","addr":"host:port"}` control frame that asks a
    `TezBridge` to re-point the tunnel's UDP leg (browser path, supported
-   by the SDK bridge; disable with `redirectAware: false`). A custom
+   by the SDK bridge; disable with `redirectAware: false`). The bridge
+   only moves to a node the engine announced to that same connection, or
+   one listed in its `allowedTargets` option, and answers `forbidden`
+   otherwise. A custom
    `createTransport` factory overrides both. The handshake then restarts
    from Hello and the remembered room is re-joined automatically. More
    than `maxRedirects` consecutive hops end the session with
@@ -417,4 +421,4 @@ MIT © [Cloudfort Tech](https://github.com/Cloudfort-Tech)
 
 ## Contributing
 
-Contributions welcome! Please read our [Contributing Guide](CONTRIBUTING.md) first.
+Contributions welcome! Open an issue or a pull request on GitHub.

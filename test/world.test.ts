@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { TezLocalPredictor } from '../src/predictor.js';
 import { lerpAngle, slerpQuat, TezPlayerView, TezWorldMirror } from '../src/world.js';
-import { F_ALL, F_POS, spawnPosition, spawnPosition3d, QUAT_IDENTITY, VEC3_ONE } from '../src/types.js';
+import { F_ALL, F_FACING, F_POS, spawnPosition, spawnPosition3d, QUAT_IDENTITY, VEC3_ONE } from '../src/types.js';
 
 /** Helper to build a full-snapshot delta with 3D fields. */
 function fullDelta(peer: number, pos: { x: number; y: number }, vel: { x: number; y: number }, facing: number) {
@@ -213,5 +213,33 @@ describe('slerpQuat', () => {
     const end = slerpQuat(a, b, 1);
     expect(start.w).toBeCloseTo(1, 5);
     expect(end.y).toBeCloseTo(1, 5);
+  });
+});
+
+describe('reordered snapshots', () => {
+  const at = (x: number) => ({ peer: 1, mask: F_POS, pos: { x, y: 0 } });
+
+  it('a late snapshot does not roll back newer state', () => {
+    const world = new TezWorldMirror();
+    world.applySnapshot(10, [at(10)], 1);
+    world.applySnapshot(9, [at(9)], 1.01);
+    expect(world.get(1)!.position.x).toBe(10);
+    expect(world.lastTick).toBe(10);
+  });
+
+  it('a late snapshot still fills fields nothing newer has written', () => {
+    const world = new TezWorldMirror();
+    world.applySnapshot(10, [at(10)], 1);
+    world.applySnapshot(9, [{ peer: 1, mask: F_FACING, facing: 2 }], 1.01);
+    expect(world.get(1)!.facing).toBe(2);
+    expect(world.get(1)!.position.x).toBe(10);
+  });
+
+  it('accepts a restarted tick counter', () => {
+    const world = new TezWorldMirror();
+    world.applySnapshot(5000, [at(10)], 1);
+    world.applySnapshot(1, [at(3)], 2);
+    expect(world.get(1)!.position.x).toBe(3);
+    expect(world.lastTick).toBe(1);
   });
 });
