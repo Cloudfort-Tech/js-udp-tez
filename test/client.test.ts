@@ -317,7 +317,7 @@ describe('TezClient receive path', () => {
     client.disconnect();
   });
 
-  it('restarts the dedupe window with every Welcome', async () => {
+  it('restarts the dedupe window with a new session, not with a repeated Welcome', async () => {
     const { client, transport } = await connectedClient();
     let chats = 0;
     client.on('chat', () => chats++);
@@ -325,7 +325,50 @@ describe('TezClient receive path', () => {
     transport.inject(chat, 2);
     transport.inject({ type: 'welcome', peerId: 7, tickRate: 30 }, 0);
     transport.inject(chat, 2);
+    expect(chats).toBe(1);
+    transport.inject({ type: 'welcome', peerId: 8, tickRate: 30 }, 0);
+    transport.inject(chat, 2);
     expect(chats).toBe(2);
+    client.disconnect();
+  });
+
+  it('takes over the session of a late Hello and rejoins its room', async () => {
+    const { client, transport } = await connectedClient({ room: 'a' });
+    const ids: number[] = [];
+    client.on('connected', (e) => ids.push(e.peerId));
+    const joins = () => transport.sent.filter((s) => s.msg.type === 'joinRoom').length;
+
+    // The JoinRoom sent after the first Welcome is still on its way.
+    transport.inject({ type: 'welcome', peerId: 8, tickRate: 30 }, 1);
+    expect(client.peerId).toBe(8);
+    expect(joins()).toBe(1);
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    expect(client.currentState).toBe(TezClientState.JoinedRoom);
+
+    // It was already answered: the new session is in no room.
+    transport.inject({ type: 'welcome', peerId: 9, tickRate: 30 }, 1);
+    expect(client.currentState).toBe(TezClientState.Connected);
+    expect(joins()).toBe(2);
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    expect(client.roomName).toBe('a');
+    expect(ids).toEqual([8, 9]);
+    client.disconnect();
+  });
+
+  it('waits two round trips before resending on a slow link', async () => {
+    const transport = new FakeTransport();
+    const client = new TezClient({}, transport);
+    const pending = client.connect();
+    await new Promise((r) => setTimeout(r, 300)); // the Welcome takes 300 ms
+    transport.inject({ type: 'welcome', peerId: 7, tickRate: 30 }, 1);
+    await pending;
+    transport.inject({ type: 'roomJoined', room: 1 }, 2);
+    void client.joinRoom('a').catch(() => {});
+    const joins = () => transport.sent.filter((s) => s.msg.type === 'joinRoom').length;
+    await new Promise((r) => setTimeout(r, 450));
+    expect(joins()).toBe(1);
+    await new Promise((r) => setTimeout(r, 350));
+    expect(joins()).toBe(2);
     client.disconnect();
   });
 

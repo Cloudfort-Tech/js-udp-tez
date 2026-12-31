@@ -72,7 +72,7 @@ export interface TezClientConfig {
   joinTimeoutMs?: number;
   /** Join attempts before `joinFailed`. Default 3. */
   joinAttempts?: number;
-  /** Reliable retransmission cadence (matches the engine's). Default 200 ms. */
+  /** Shortest reliable resend delay; slow links wait two round trips. Default 200 ms. */
   retransmitIntervalMs?: number;
   /** Reliable retransmission budget per message. Default 8. */
   maxRetransmits?: number;
@@ -227,6 +227,9 @@ export class TezClient extends Emitter<TezClientEvents> {
   private _peerId: PeerId = 0;
   private _tickRate = 0;
   private _rttMs = 0;
+  /** Round trip that resends allow for, in seconds; rises at once, falls slowly. */
+  private resendRtt = 0;
+  private firstHelloAt = -1;
 
   // Stats.
   packetsIn = 0;
@@ -443,12 +446,13 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.lastServerPacketAt = now;
     const { seq, msg } = decoded;
 
-    // Every Welcome starts a fresh reliable sequence space (driver.rs).
-    if (msg.type === 'welcome') this.ackTracker.reset();
+    // A new session starts a fresh reliable sequence space (driver.rs); a
+    // repeated Welcome for the current one does not.
+    if (msg.type === 'welcome' && !(this.online && msg.peerId === this._peerId)) this.ackTracker.reset();
 
     if (seq !== 0) {
       const fresh = this.ackTracker.observe(seq);
-      const ack = this.ackTracker.ack();
+      const ack = this.ackTracker.ack(seq);
       if (ack) this.sendRaw({ type: 'ack', seq: ack.seq, bitmask: ack.bitmask }, 0);
       if (!fresh) return; // retransmission of a packet already delivered
     }
@@ -479,6 +483,7 @@ export class TezClient extends Emitter<TezClientEvents> {
       case 'pong': {
         const sentUs = Number(msg.token);
         this._rttMs = Math.max(0, now * 1_000_000 - sentUs) / 1000;
+        this.resendRtt = Math.max(this._rttMs / 1000, this.resendRtt * 0.7);
         this.emit('pong', { rttMs: this._rttMs });
         break;
       }
@@ -513,7 +518,14 @@ export class TezClient extends Emitter<TezClientEvents> {
   }
 
   private handleWelcome(peerId: PeerId, tickRate: number, now: number): void {
-    if (this.state !== TezClientState.Connecting) return; // re-handshake echo
+    if (this.online) {
+      if (peerId !== this._peerId) this.adoptNewSession(peerId, tickRate);
+      return;
+    }
+    if (this.state !== TezClientState.Connecting) return;
+    // Includes any lost Hello, so it can be far too long: capped until the first Pong.
+    if (this.firstHelloAt >= 0) this.resendRtt = Math.min(now - this.firstHelloAt, 1);
+    this.firstHelloAt = -1;
     this._peerId = peerId;
     this._tickRate = tickRate;
     this.lastServerPacketAt = now;
@@ -536,6 +548,23 @@ export class TezClient extends Emitter<TezClientEvents> {
     // and is re-joined automatically (pendingRoomName is kept across
     // joins precisely for this path).
     if (this.pendingRoomName !== null) this.sendJoin();
+  }
+
+  /**
+   * A retried Hello that reached the server late replaced our session: only
+   * the newest peer id is alive, and it is in no room unless a JoinRoom is
+   * still on its way.
+   */
+  private adoptNewSession(peerId: PeerId, tickRate: number): void {
+    this.log(`session replaced: peer ${this._peerId} is now ${peerId}`);
+    this._peerId = peerId;
+    this._tickRate = tickRate;
+    this.joinedRoomId = 0;
+    this.joinedRoomName = null;
+    this.world.clear();
+    this.state = TezClientState.Connected;
+    this.emit('connected', { peerId, tickRate });
+    if (this.online && this.pendingRoomName !== null && this.joinSentAt < 0) this.sendJoin();
   }
 
   private handleRoomJoined(room: RoomId): void {
@@ -692,8 +721,10 @@ export class TezClient extends Emitter<TezClientEvents> {
 
     // Reliable retransmission until the engine's Ack covers the message.
     if (this.pendingReliable.size > 0) {
+      // Resending before the ack can be back only sends the message twice.
+      const delay = Math.max(this.cfg.retransmitIntervalMs / 1000, 2 * this.resendRtt);
       for (const [seq, pending] of this.pendingReliable) {
-        if (now - pending.sentAt < this.cfg.retransmitIntervalMs / 1000) continue;
+        if (now - pending.sentAt < delay) continue;
         if (pending.retries >= this.cfg.maxRetransmits) {
           this.pendingReliable.delete(seq);
           this.sendErrors++;
@@ -906,6 +937,7 @@ export class TezClient extends Emitter<TezClientEvents> {
     this.joinSentAt = -1;
     this.joinAttemptCount = 0;
     this.lastPingSentAt = -1;
+    this.firstHelloAt = -1;
   }
 
   /** A rebind/reconnect async path is still authoritative only while its
@@ -934,6 +966,7 @@ export class TezClient extends Emitter<TezClientEvents> {
     const token = typeof this.cfg.token === 'string' ? new TextEncoder().encode(this.cfg.token) : this.cfg.token;
     this.sendRaw({ type: 'hello', token }, 0);
     this.helloSentAt = this.networkTime;
+    if (this.firstHelloAt < 0) this.firstHelloAt = this.helloSentAt;
   }
 
   private sendPing(now: number): void {

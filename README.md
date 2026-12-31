@@ -32,6 +32,7 @@ import { TezClient, WebSocketTunnelTransport } from '@cloudfort/tez-sdk';
 const transport = new WebSocketTunnelTransport({ url: 'wss://game.example/tez' });
 const client = new TezClient({ room: 'my-room' }, transport);
 
+// Can fire again with a new peerId (reconnect, redirect, slow handshake).
 client.on('connected', ({ peerId, tickRate }) => {
   console.log('Connected to Tez server!', peerId, tickRate);
 });
@@ -151,7 +152,7 @@ The client is transport-agnostic: pass a `WebSocketTunnelTransport` (browser),
 | `pingIntervalMs` | Heartbeat interval (default 2 000; the server evicts peers silent for 10 s) |
 | `serverSilenceTimeoutMs` | No packet from the server within this window → connection loss (default 8 000) |
 | `joinTimeoutMs` / `joinAttempts` | JoinRoom retry watchdog (default 5 000 ms / 3 attempts) |
-| `retransmitIntervalMs` / `maxRetransmits` | Reliable retransmission (default 200 ms / 8) |
+| `retransmitIntervalMs` / `maxRetransmits` | Shortest resend delay and resend budget for reliable messages (default 200 ms / 8). On slow links the delay is two round trips |
 | `maxRedirects` | Consecutive `RoomRedirect` hops tolerated before `disconnected { reason: RedirectLoop }` (default 4). The counter resets on every successful room join |
 | `reconnectMax` | Reconnect attempts per connection-loss episode before `disconnected { reason: ReconnectFailed }` (default 3; `0` disables reconnecting) |
 | `reconnectDelayMs` | Base reconnect backoff; attempt N waits `base × 2^(N−1)` ms (default 500, no jitter) |

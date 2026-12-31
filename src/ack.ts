@@ -43,8 +43,15 @@ export class AckTracker {
     return fresh;
   }
 
-  /** The ack to send, if any reliable packet has been observed. */
-  ack(): { seq: number; bitmask: number } | null {
+  /**
+   * The ack to send, if any reliable packet has been observed. Pass the
+   * packet just received: one too old for the bitmask is acked on its own,
+   * or the server would never see it acked.
+   */
+  ack(received = this.highest): { seq: number; bitmask: number } | null {
+    if (this.mask !== 0 && received < this.highest && this.highest - received >= ACK_WINDOW) {
+      return { seq: received, bitmask: 1 };
+    }
     return this.mask !== 0 ? { seq: this.highest, bitmask: this.mask } : null;
   }
 
