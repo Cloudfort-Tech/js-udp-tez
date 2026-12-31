@@ -16,6 +16,13 @@
  * Production setups mint tokens server-side (e.g. in your login service)
  * and hand them to clients — never ship the shared key to clients.
  *
+ * This module mints v1 (global-key) tokens only. When the engine runs with
+ * `--auth-apps-mysql`, per-app v2 tokens (variable length, keyed by the
+ * tenant's base64-decoded `tez_channels_apps.secret`) are also accepted —
+ * mint those in your backend; the SDK passes any token bytes through
+ * opaquely. See docs/SDK.md §Authentication in the engine repo for the
+ * byte layout and a PHP minter example.
+ *
  * Uses `node:crypto` when available, WebCrypto otherwise. Zero deps.
  */
 

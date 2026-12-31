@@ -144,7 +144,7 @@ The client is transport-agnostic: pass a `WebSocketTunnelTransport` (browser),
 
 | Option | Description |
 |---|---|
-| `token` | Handshake token (string or bytes). Dev servers accept anything; with an auth key it must be a 48-byte HMAC token (`mintToken`) |
+| `token` | Handshake token (string or bytes). Dev servers accept anything; with an auth key it must be a backend-minted HMAC token — v1 (48 bytes, `mintToken`) or per-app v2 (`--auth-apps-mysql`, opaque variable-length; mint server-side from the app's registry secret) |
 | `room` | Room to join automatically after every handshake — including re-handshakes after a redirect or reconnect |
 | `handshakeTimeoutMs` | How long to keep retrying Hellos before giving up (default 10 000) |
 | `helloRetryMs` | Hello retry cadence (default 500) |
