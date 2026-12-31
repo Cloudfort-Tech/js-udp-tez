@@ -43,6 +43,14 @@ interface Sample {
 }
 
 const BUFFER_SIZE = 32;
+/** Ticks further back than this mean the server's counter restarted. */
+const MAX_LATE_TICKS = 300;
+
+/** Whether `tick` is a late (reordered) one relative to `reference`; wrap-safe. */
+function isOlderTick(tick: number, reference: number): boolean {
+  const behind = (reference - tick) | 0;
+  return behind > 0 && behind <= MAX_LATE_TICKS;
+}
 
 export class TezPlayerView {
   /**
@@ -71,6 +79,8 @@ export class TezPlayerView {
   /** True once at least one full (F_ALL) snapshot has been applied. */
   hasFullSnapshot = false;
 
+  /** Tick that last wrote each field, in mask-bit order. */
+  private readonly fieldTicks = [0, 0, 0, 0, 0, 0, 0];
   private buf: Sample[] = new Array(BUFFER_SIZE);
   private start = 0;
   private count = 0;
@@ -84,14 +94,25 @@ export class TezPlayerView {
 
   /** Apply one decoded delta; `now` is the network-clock receive time (s). */
   applyDelta(delta: PlayerDelta, tick: number, now: number): void {
-    if (delta.pos) this.position = delta.pos;
-    if (delta.vel) this.velocity = delta.vel;
-    if (delta.facing !== undefined) this.facing = delta.facing;
-    if (delta.pos3d) this.position3d = delta.pos3d;
-    if (delta.vel3d) this.velocity3d = delta.vel3d;
-    if (delta.rotation) this.rotation = delta.rotation;
-    if (delta.scale) this.scale = delta.scale;
-    this.lastTick = tick;
+    // UDP reorders: a late snapshot must not roll back newer state, but the
+    // fields nothing newer has touched are still worth taking.
+    const late = isOlderTick(tick, this.lastTick);
+    let changed = !late;
+    const take = (field: number): boolean => {
+      if (late && isOlderTick(tick, this.fieldTicks[field])) return false;
+      this.fieldTicks[field] = tick;
+      changed = true;
+      return true;
+    };
+    if (delta.pos && take(0)) this.position = delta.pos;
+    if (delta.vel && take(1)) this.velocity = delta.vel;
+    if (delta.facing !== undefined && take(2)) this.facing = delta.facing;
+    if (delta.pos3d && take(3)) this.position3d = delta.pos3d;
+    if (delta.vel3d && take(4)) this.velocity3d = delta.vel3d;
+    if (delta.rotation && take(5)) this.rotation = delta.rotation;
+    if (delta.scale && take(6)) this.scale = delta.scale;
+    if (!changed) return;
+    if (!late) this.lastTick = tick;
     if (delta.mask === F_ALL) this.hasFullSnapshot = true;
 
     // Discontinuities are detected by 2D distance: a big jump wipes history.
@@ -355,6 +376,6 @@ export class TezWorldMirror {
     for (const d of deltas) {
       this.ensure(d.peer).applyDelta(d, tick, now);
     }
-    if (deltas.length > 0) this.lastTick = tick;
+    if (deltas.length > 0 && !isOlderTick(tick, this.lastTick)) this.lastTick = tick;
   }
 }

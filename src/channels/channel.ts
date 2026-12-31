@@ -103,6 +103,18 @@ export class TezChannel {
   }
   /** @internal */
   fail(error: TezChannelError): void { this.invoke(this.errors, error); }
+  /** Pusher-compatible presence change: no revision, so apply it idempotently. */
+  private applyUnversioned(frame: Extract<ChannelFrame, { type: 'member_added' | 'member_removed' }>): void {
+    const previous = this.roster.get(frame.user_id);
+    if (frame.type === 'member_added') {
+      const member = { user_id: frame.user_id, user_info: frame.user_info };
+      this.roster.set(frame.user_id, member);
+      if (!previous) this.invoke(this.joins, member);
+    } else if (previous) {
+      this.roster.delete(frame.user_id);
+      this.invoke(this.leaves, previous);
+    }
+  }
   /** @internal */
   accept(frame: ChannelFrame): void {
     if (frame.type === 'subscribed') {
@@ -119,6 +131,7 @@ export class TezChannel {
       this.invoke(this.events.get(frame.event) ?? [], frame.data, frame.event_id);
       if (this.ready) this.invoke(this.all, frame.event, frame.data, frame.event_id);
     } else if (this.ready && (frame.type === 'member_added' || frame.type === 'member_removed')) {
+      if (frame.revision === undefined) { this.applyUnversioned(frame); return; }
       if (this.memberRevision !== undefined && frame.revision <= this.memberRevision) return;
       if (this.memberRevision === undefined || frame.revision !== this.memberRevision + 1) {
         this.client.protocolFailure(new TezChannelError('presence_gap', 'Presence revision gap; a fresh snapshot is required.', this.name));

@@ -348,6 +348,25 @@ describe('TezClient reconnect', () => {
     expect(client.currentState).toBe(TezClientState.Disconnected);
   });
 
+  it('spends the whole attempt budget when the server stays silent after a re-open', async () => {
+    const t = new FakeTransport();
+    const client = new TezClient(
+      { serverSilenceTimeoutMs: 60, handshakeTimeoutMs: 60, helloRetryMs: 20, reconnectMax: 3, reconnectDelayMs: 5 },
+      t,
+    );
+    const attempts: number[] = [];
+    let reason: TezDisconnectReason | null = null;
+    client.on('reconnecting', (e) => attempts.push(e.attempt));
+    client.on('disconnected', (e) => (reason = e.reason));
+    const pending = client.connect();
+    await flush();
+    t.inject({ type: 'welcome', peerId: 7, tickRate: 30 }, 0);
+    await pending;
+    await waitFor(() => reason !== null, 4000);
+    expect(attempts).toEqual([1, 2, 3]);
+    expect(reason).toBe(TezDisconnectReason.ReconnectFailed);
+  });
+
   it('reconnects on transport close while joined, and skips reconnect when reconnectMax=0', async () => {
     const t = new FakeTransport();
     const attempts: number[] = [];

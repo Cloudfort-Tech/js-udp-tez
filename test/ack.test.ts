@@ -45,6 +45,15 @@ describe('AckTracker (port of tez-core::protocol::AckTracker)', () => {
     expect(t.ack()).toEqual({ seq: 40, bitmask: 1 });
   });
 
+  it('acks a packet too old for the bitmask on its own', () => {
+    const t = new AckTracker();
+    t.observe(40);
+    t.observe(8); // 32 behind
+    expect(t.ack(8)).toEqual({ seq: 8, bitmask: 1 });
+    t.observe(9); // 31 behind: still in the bitmask
+    expect(t.ack(9)).toEqual({ seq: 40, bitmask: (0x80000000 | 1) >>> 0 });
+  });
+
   it('duplicate observations are idempotent', () => {
     const t = new AckTracker();
     t.observe(7);

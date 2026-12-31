@@ -2,7 +2,7 @@
  * WebSocket datagram-tunnel transport — the browser path to a Tez engine.
  *
  * Browsers cannot open raw UDP sockets, so a lightweight bridge process
- * (see `TezBridge` in `@tez/sdk/node`) relays one datagram per binary
+ * (see `TezBridge` in `@cloudfort/tez-sdk/node`) relays one datagram per binary
  * WebSocket frame between the browser and the engine. Each tunnel
  * connection maps to its own engine session (its own ephemeral UDP port).
  *

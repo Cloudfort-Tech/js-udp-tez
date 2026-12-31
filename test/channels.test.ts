@@ -350,3 +350,24 @@ describe('actual ws 8 transport', () => {
     }
   });
 });
+
+describe('pusher-compatible presence', () => {
+  it('delivers joins and leaves although the frames carry no revision', () => {
+    const c = client({ authorizer: () => ({ auth: 'g' }) });
+    const room = c.presenceChannel('room');
+    const joined: string[] = [], left: string[] = [];
+    room.joining(m => joined.push(m.user_id)).leaving(m => left.push(m.user_id));
+    socket().open();
+    return flush().then(() => {
+      const push = (event: string, data: unknown) =>
+        socket().raw(JSON.stringify({ event, channel: 'presence-room', data: JSON.stringify(data) }));
+      push('pusher_internal:subscription_succeeded', { presence: { count: 1, hash: { a: {} } } });
+      push('pusher_internal:member_added', { user_id: 'b', user_info: {} });
+      push('pusher_internal:member_added', { user_id: 'b', user_info: {} });
+      push('pusher_internal:member_removed', { user_id: 'a' });
+      expect(joined).toEqual(['b']);
+      expect(left).toEqual(['a']);
+      expect([...room.members.keys()]).toEqual(['b']);
+    });
+  });
+});
