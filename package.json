@@ -1,6 +1,6 @@
 {
   "name": "@cloudfort/tez-sdk",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "Blazing-fast realtime client SDK for the Tez UDP engine — for any game (2D, 3D, VR) and any application or service, in Node.js and the browser.",
   "type": "module",
   "license": "MIT",
